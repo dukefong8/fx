@@ -75,8 +75,9 @@ async (Fx m) =
         handler = \case
           ThreadKilled -> do
             self <- myThreadId
-            atomically (modifyTVar' live (removeThread self))
-            void $ atomically (tryPutTMVar futureVar (Left Nothing))
+            atomically $ do
+              modifyTVar' live (removeThread self)
+              void $ tryPutTMVar futureVar (Left Nothing)
           exc -> throwIO exc
     tid <- uninterruptibleMask_ $ do
       tid <- forkIO $ handle handler do
