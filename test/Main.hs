@@ -638,6 +638,64 @@ main = hspec do
     released <- pollUntil 2000000 (readIORef siblingReleasedRef)
     released `shouldBe` True
 
+  it "cancelled loser lets its in-flight release finish" do
+    -- The racer cancels the loser while it runs its release. The cancel
+    -- defers to cleanup exit instead of blocking on delivery, so the run
+    -- ends before the release completes, and the release still runs to
+    -- completion afterwards. On the pre-claim code the canceller blocks on
+    -- delivery until the backstop opens the gate, which the late flag records.
+    finishedRef <- newIORef False
+    backstopRef <- newIORef False
+    gateVar <- newEmptyMVar
+    _ <- forkIO (threadDelay 5000000 >> do
+      f <- readIORef finishedRef
+      if f then pure () else writeIORef backstopRef True >> putMVar gateVar ())
+    let loserScope :: Scope Void ()
+        loserScope = do
+          _ <- acquire (pure () :: Fx () Void ())
+          _ <- registerRelease ((runTotalIO $ \_ -> do
+            takeMVar gateVar
+            writeIORef finishedRef True) :: Fx () Void ())
+          pure ()
+        loser :: Fx () Void ()
+        loser = scoping loserScope (pure ())
+        winner :: Fx () Void ()
+        winner = runTotalIO (\_ -> threadDelay 200000)
+        body :: Fx () Void ()
+        body = concurrently $ \lift -> lift winner <|> lift loser
+    resVar <- newEmptyMVar
+    _ <- forkIO $ (try (runFx body) :: IO (Either FxException ())) >>= putMVar resVar
+    res <- takeMVar resVar
+    case res of
+      Left exc -> expectationFailure ("run failed: " ++ show exc)
+      Right () -> return ()
+    late <- readIORef backstopRef
+    late `shouldBe` False
+    putMVar gateVar ()
+    finished <- pollUntil 2000000 (readIORef finishedRef)
+    finished `shouldBe` True
+
+  it "foreign ThreadKilled to a child surfaces as async" do
+    -- A ThreadKilled that no sweep or cancel claimed is not teardown: the
+    -- run fails with the async reason instead of the crashed-future bug.
+    childTidVar <- newEmptyMVar
+    let child :: Fx () SomeException ()
+        child = do
+          runTotalIO (\_ -> myThreadId >>= putMVar childTidVar)
+          runTotalIO (\_ -> threadDelay 5000000)
+        body :: Fx () Void ()
+        body = void $ bindM2 (\_ _ -> pure ()) (absorbErr (const ()) child) (runTotalIO (\_ -> threadDelay 300000))
+    resVar <- newEmptyMVar
+    _ <- forkIO $ (try (runFx body) :: IO (Either FxException ())) >>= putMVar resVar
+    childTid <- takeMVar childTidVar
+    threadDelay 100000
+    throwTo childTid ThreadKilled
+    res <- takeMVar resVar
+    case res of
+      Left (FxException _ (AsyncFxExceptionReason _) _) -> return ()
+      Left exc -> expectationFailure ("Wrong reason: " ++ show exc)
+      Right () -> expectationFailure "foreign kill was swallowed"
+
   it "A thread that leaves cleanup during the sweep is killed and releases its outer resource" do
     -- The sweep re-scans while new threads become claimable, so a child that
     -- exits cleanup mid-sweep is caught in a later pass and its outer release

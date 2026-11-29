@@ -505,6 +505,9 @@ awaitQuiescence runState = do
 --
 -- The wait runs unmasked: the kill is delivered by the sweep's 'killThread',
 -- which blocks until delivery, and the sweep then records 'Delivered'.
+-- A swallowed 'ThreadKilled' is rechecked against the registry: only the
+-- claimed kill may stand in for it, a foreign kill is rethrown so the
+-- release never runs under a mistaken absorb.
 absorbClaim :: (forall a. IO a -> IO a) -> TVar RunState -> IO ()
 absorbClaim unmask runState = do
   tid <- myThreadId
@@ -519,7 +522,11 @@ absorbClaim unmask runState = do
     )
     ( \(exc :: SomeException) ->
         case fromException exc of
-          Just ThreadKilled -> pure ()
+          Just ThreadKilled -> do
+            delivered <- atomically (claimStateOf runState tid)
+            case delivered of
+              Just Delivered -> pure ()
+              _ -> throwIO exc
           Nothing -> throwIO exc
     )
 

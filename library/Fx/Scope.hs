@@ -153,7 +153,11 @@ withCleanupPhase :: (forall a. IO a -> IO a) -> TVar RunState -> IO a -> IO a
 withCleanupPhase unmask runState action = do
   tid <- myThreadId
   claimed <- atomically (enterCleanup runState tid)
-  let runAction = action `finally` (void (atomically (exitCleanup runState tid)))
+  -- A cancel deferred while this thread was in cleanup is honoured when the
+  -- outermost cleanup exits, so no deferred cancel is ever lost.
+  let runAction = action `finally` (do
+        honoured <- atomically (exitCleanup runState tid)
+        when honoured (throwIO ThreadKilled))
   if claimed
     then do
       deferred <- absorbClaimDeferring unmask runState Nothing

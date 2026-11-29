@@ -67,12 +67,21 @@ async (Fx m) =
     futureVar <- newEmptyTMVarIO
     childReady <- newEmptyMVar
 
-    let handler = \case
+    let postAsync self exc = case fromException exc of
+          Just (asyncExc :: SomeAsyncException) -> crash callStack [self] (AsyncFxExceptionReason asyncExc)
+          Nothing -> crash callStack [self] (BugFxExceptionReason (Strings.unexpectedException exc))
+        handler = \case
           ThreadKilled -> do
             self <- myThreadId
-            atomically do
-              _ <- unregisterWithPhase runState self
-              void $ tryPutTMVar futureVar (Left Nothing)
+            phase <- atomically (unregisterWithPhase runState self)
+            -- The inner path already classified the kills it observed, so an
+            -- entry still present here means the kill landed outside that
+            -- scope. A claimed kill is the sweep's or a deferred cancel's:
+            -- silent. An unclaimed kill is foreign: post it as an async fatal.
+            case phase of
+              Just Unclaimed -> postAsync self (toException ThreadKilled)
+              _ -> pure ()
+            atomically (void (tryPutTMVar futureVar (Left Nothing)))
           exc -> throwIO exc
     tid <- uninterruptibleMask_ $ do
       tid <- forkIO $ handle handler do
@@ -82,14 +91,24 @@ async (Fx m) =
         let childCrash stack tids dls = crash stack (tid : tids) dls
             removeSelf = atomically (unregister runState tid)
 
-            -- Only `ThreadKilled` goes to the outer handler, which ends
-            -- the future empty without a fatal failure. Any other
-            -- asynchronous exception is posted as a fatal failure here,
-            -- so an awaiter sees it instead of an uncaught exception
-            -- leaving the future unfilled.
-            handle exc
-              | Just ThreadKilled <- fromException exc =
-                  throwIO exc
+            -- Death classification is atomic remove-and-report, so the verdict
+            -- never observes a claim committed after the check. A claimed
+            -- kill belongs to the sweep or a deferred cancel and ends the
+            -- future silent. An unclaimed kill is foreign and is posted as
+            -- an async fatal, like any other async. Any other asynchronous
+            -- exception is posted as a fatal failure here, so an awaiter
+            -- sees it instead of an uncaught exception leaving the future
+            -- unfilled.
+            postAsync exc = case fromException exc of
+              Just (asyncExc :: SomeAsyncException) ->
+                childCrash callStack [] (AsyncFxExceptionReason asyncExc)
+              Nothing ->
+                childCrash callStack [] (BugFxExceptionReason (Strings.unexpectedException exc))
+            handlePhase phase exc
+              | Just ThreadKilled <- fromException exc = case phase of
+                  Just Claimed -> pure ()
+                  Just Delivered -> pure ()
+                  _ -> postAsync exc
               | Just (asyncExc :: SomeAsyncException) <- fromException exc =
                   childCrash callStack [] (AsyncFxExceptionReason asyncExc)
               | Just errorCall <- fromException exc =
@@ -111,8 +130,8 @@ async (Fx m) =
                   atomically (putTMVar futureVar (first Just res))
             )
             ( \exc -> return $ do
-                removeSelf
-                handle exc
+                phase <- atomically (unregisterWithPhase runState tid)
+                handlePhase phase exc
                 atomically (putTMVar futureVar (Left Nothing))
             )
 
@@ -150,6 +169,15 @@ await (Future _ m) =
                   fail "Thread crashed with uncaught exception waiting for result."
           )
 
+-- |
+-- Cancel a future through the claim protocol: kill only a body-phase claim,
+-- defer an in-cleanup target to cleanup exit, and leave an already-claimed
+-- target to the sweep that claimed it. Never blocks and never double-kills.
 cancel :: Future err res -> Fx env err' ()
 cancel (Future Nothing _) = return ()
-cancel (Future (Just tid) _) = runTotalIO (\_ -> killThread tid `catch` \(_ :: SomeException) -> return ())
+cancel (Future (Just tid) _) =
+  Fx $ ReaderT $ \(FxEnv _ _ _ runState _) -> ExceptT $ do
+    action <- atomically (claimForCancel runState tid)
+    case action of
+      CancelNow -> deliverClaim runState tid >> pure (Right ())
+      _ -> pure (Right ())
