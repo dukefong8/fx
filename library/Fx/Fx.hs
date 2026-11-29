@@ -236,43 +236,49 @@ runFxInIO (Fx m) = uninterruptibleMask $ \unmask -> do
       tid <- myThreadId
       let crash stack tids reason = atomically (writeTQueue fatalErrChan (FxException (tid : tids) reason stack))
           fxEnv = FxEnv unmask unmask crash runState ()
-      finalize <-
-        catch
-            ( do
-                resOrVoid <- runExceptT (runReaderT m fxEnv)
-                return $ case resOrVoid of
-                  Right res -> atomically (putTMVar resVar res)
-                  Left a ->
-                    catch
-                      ( do
-                          _ <- evaluate a
-                          crash callStack [] (BugFxExceptionReason "Unexpected void")
-                      )
-                      (\errorCall -> crash callStack [] (ErrorCallFxExceptionReason errorCall))
-            )
-            ( \exc -> return $
-                case fromException exc of
-                  -- An asynchronous exception that reached the worker, e.g. a
-                  -- kill during unmasked user IO. If the registry entry is
-                  -- still unclaimed, this worker drops itself and owns the
-                  -- sweep, so children of the run do not outlive it. If the
-                  -- sweep already claimed it, the waiter is abandoning the run
-                  -- and sweeps the remaining threads itself. The post (not a
-                  -- rethrow) is what wakes the waiter, so this stays a `crash`.
-                  Just (asyncExc :: SomeAsyncException) -> do
-                    owned <- atomically (takeSweepOwnership runState tid)
-                    -- Post before sweeping, so a sweep defect cannot hide the failure.
-                    crash callStack [] (AsyncFxExceptionReason asyncExc)
-                    when owned (abandonRun runState)
-                  Nothing -> case fromException exc of
-                    -- Catch calls to `error`.
-                    Just (errorCall :: ErrorCall) -> crash callStack [] (ErrorCallFxExceptionReason errorCall)
-                    -- Anything else is a defect we could miss.
-                    Nothing -> crash callStack [] (BugFxExceptionReason (Strings.unexpectedException exc))
-            )
+      -- Unregister on every death path via one top-level finally, so a
+      -- corpse entry can never hang the abandon barrier.
+      finally
+        ( do
+            finalize <-
+              catch
+                ( do
+                    resOrVoid <- runExceptT (runReaderT m fxEnv)
+                    return $ case resOrVoid of
+                      Right res -> atomically (putTMVar resVar res)
+                      Left a ->
+                        catch
+                          ( do
+                              _ <- evaluate a
+                              crash callStack [] (BugFxExceptionReason "Unexpected void")
+                          )
+                          (\errorCall -> crash callStack [] (ErrorCallFxExceptionReason errorCall))
+                )
+                ( \exc -> return $
+                    case fromException exc of
+                      -- An asynchronous exception that reached the worker, e.g. a
+                      -- kill during unmasked user IO. If the registry entry is
+                      -- still unclaimed, this worker drops itself and owns the
+                      -- sweep, so children of the run do not outlive it. If the
+                      -- sweep already claimed it, the waiter is abandoning the run
+                      -- and sweeps the remaining threads itself. The post (not a
+                      -- rethrow) is what wakes the waiter, so this stays a `crash`.
+                      Just (asyncExc :: SomeAsyncException) -> do
+                        owned <- atomically (takeSweepOwnership runState tid)
+                        -- Post before sweeping, so a sweep defect cannot hide the failure.
+                        crash callStack [] (AsyncFxExceptionReason asyncExc)
+                        when owned (abandonRun runState)
+                      Nothing -> case fromException exc of
+                        -- Catch calls to `error`.
+                        Just (errorCall :: ErrorCall) -> crash callStack [] (ErrorCallFxExceptionReason errorCall)
+                        -- Anything else is a defect we could miss.
+                        Nothing -> crash callStack [] (BugFxExceptionReason (Strings.unexpectedException exc))
+                )
 
-      -- Throw errors or post the result
-      finalize
+            -- Throw errors or post the result
+            finalize
+        )
+        (atomically (unregister runState tid))
 
   -- Registered by this thread under the entry mask before releasing the
   -- worker, so the worker cannot enter cleanup before registration and the
@@ -324,10 +330,12 @@ runFxInIO (Fx m) = uninterruptibleMask $ \unmask -> do
 --
 -- Each pass claims every thread that is idle at that instant and kills them
 -- oldest-first, so the worker stops spawning new work before its children
--- die. A pass repeats while it claimed something, which catches a thread
--- that leaves cleanup during the sweep. A thread that leaves cleanup after
--- the final pass's snapshot can still escape, the same best-effort limit as
--- a child that registers after a snapshot.
+-- die. When a pass claims nothing but the registry is non-empty, the loop
+-- waits in the same transaction for the registry to change instead of
+-- terminating, which catches a thread that leaves cleanup after the pass's
+-- snapshot. The loop only ends on a quiescent registry, so abandoning is
+-- also the join: every thread unregisters on death, and the run does not
+-- return until all of them have.
 --
 -- Each kill blocks until delivered, so a thread stuck in an uninterruptible
 -- mask blocks both abandonment return and the remaining kills.
@@ -338,13 +346,12 @@ runFxInIO (Fx m) = uninterruptibleMask $ \unmask -> do
 abandonRun :: TVar RunState -> IO ()
 abandonRun runState = uninterruptibleMask_ do
   self <- myThreadId
-  let loop = do
-        step <- atomically (claimForSweep runState self)
+  let loop = join $ atomically $ do
+        step <- claimForSweep runState self
         case step of
-          SweepPass victims -> do
-            forM_ victims (deliverClaim runState)
-            loop
-          _ -> pure ()
+          SweepPass victims -> pure (mapM_ (deliverClaim runState) victims >> loop)
+          SweepIdle -> retry
+          SweepEmpty -> pure (pure ())
   loop
 
 -- |

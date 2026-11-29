@@ -762,6 +762,37 @@ main = hspec do
     released <- pollUntil 2000000 (readIORef releasedRef)
     released `shouldBe` True
 
+  it "abandon joins releases" do
+    -- Abandoning does not return until an in-flight release has run to
+    -- completion: finished is already true the moment the abandoned run
+    -- throws, with no polling. Before the joining loop the waiter returned
+    -- while the release was still gated.
+    startedRef <- newIORef False
+    finishedRef <- newIORef False
+    gateVar <- newEmptyMVar
+    let scope :: Scope Void ()
+        scope = do
+          _ <- acquire (pure () :: Fx () Void ())
+          _ <- registerRelease ((runTotalIO $ \_ -> do
+            writeIORef startedRef True
+            takeMVar gateVar
+            writeIORef finishedRef True) :: Fx () Void ())
+          pure ()
+        body :: Fx () Void ()
+        body = scoping scope (pure ())
+    resVar <- newEmptyMVar
+    runner <- forkIO ((try (runFx body) :: IO (Either SomeException ())) >>= putMVar resVar)
+    started <- pollUntil 2000000 (readIORef startedRef)
+    started `shouldBe` True
+    killThread runner
+    _ <- forkIO (threadDelay 500000 >> putMVar gateVar ())
+    res <- takeMVar resVar
+    case res of
+      Left (_ :: SomeException) -> return ()
+      Right _ -> expectationFailure "run returned instead of throwing"
+    finished <- readIORef finishedRef
+    finished `shouldBe` True
+
   it "A thread that leaves cleanup during the sweep is killed and releases its outer resource" do
     -- The sweep re-scans while new threads become claimable, so a child that
     -- exits cleanup mid-sweep is caught in a later pass and its outer release
