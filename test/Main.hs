@@ -5,6 +5,7 @@ import Control.Monad.Parallel (bindM2)
 import qualified Data.Map.Strict as Map
 import Fx
 import Fx.Fx (RunState (..), Starting (..), registerIntent, registerThread)
+import Fx.Scope (decideClaimedExit)
 import Test.Hspec
 import Prelude hiding (choose, IOError)
 
@@ -951,6 +952,38 @@ main = hspec do
     atomically (registerThread runState tid)
     s2 <- starting <$> readTVarIO runState
     s2 `shouldBe` 0
+
+  it "unit: claimed cleanup exit prefers deferred over honoured kill" do
+    let deferred :: Maybe SomeException
+        deferred = Just (toException UserInterrupt)
+        boom :: SomeException
+        boom = toException (ErrorCall "boom")
+        checkThreadKilled r = case r of
+          Left exc -> case fromException exc of
+            Just ThreadKilled -> pure ()
+            _ -> expectationFailure ("expected ThreadKilled, got " ++ show exc)
+          Right _ -> expectationFailure "expected ThreadKilled"
+        checkDeferred r = case r of
+          Left exc -> case fromException exc of
+            Just UserInterrupt -> pure ()
+            _ -> expectationFailure ("expected the deferred kill, got " ++ show exc)
+          Right _ -> expectationFailure "expected the deferred kill"
+        checkBoom r = case r of
+          Left exc -> case fromException exc of
+            Just (ErrorCall msg) -> msg `shouldBe` "boom"
+            _ -> expectationFailure ("expected the action error, got " ++ show exc)
+          Right _ -> expectationFailure "expected the action error"
+    -- Honoured: deferred wins, else the kill, regardless of the outcome.
+    checkDeferred (decideClaimedExit True deferred (Right ()))
+    checkDeferred (decideClaimedExit True deferred (Left boom))
+    checkThreadKilled (decideClaimedExit True Nothing (Right ()))
+    checkThreadKilled (decideClaimedExit True Nothing (Left boom))
+    -- Unhonoured: the action outcome stands, except a quiet exit still ends
+    -- the claimed thread.
+    checkBoom (decideClaimedExit False Nothing (Left boom))
+    checkBoom (decideClaimedExit False deferred (Left boom))
+    checkDeferred (decideClaimedExit False deferred (Right ()))
+    checkThreadKilled (decideClaimedExit False Nothing (Right ()))
 
 data ReviewAsyncException = ReviewAsyncException String
   deriving stock (Show, Typeable)

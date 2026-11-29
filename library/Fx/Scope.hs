@@ -7,6 +7,9 @@ module Fx.Scope
     releasing,
     registerRelease,
     scoping,
+
+    -- * Cleanup exit decision (unit-tested; see 'withCleanupPhase')
+    decideClaimedExit,
   )
 where
 
@@ -142,6 +145,17 @@ scoping (Scope (Fx acquire)) (Fx fx) =
             releasing <- withCleanupPhase unmask live runRelease
             return (resOrErr <* releasing)
 
+-- | Decide how a claimed cleanup exits. A stashed foreign exception wins
+-- over the honoured kill, since it was queued first; the honoured kill
+-- wins over a quiet exit or the action's own failure, so a deferred cancel
+-- is never lost. An unhonoured action failure propagates unchanged.
+decideClaimedExit :: Bool -> Maybe SomeException -> Either SomeException a -> Either SomeException a
+decideClaimedExit honoured deferred result = case result of
+  Left e
+    | honoured -> maybe (Left (toException ThreadKilled)) Left deferred
+    | otherwise -> Left e
+  Right _ -> maybe (Left (toException ThreadKilled)) Left deferred
+
 -- Run an action while the current thread is in its cleanup phase.
 --
 -- If an abandon claim was already committed for this thread, the kill is
@@ -149,23 +163,31 @@ scoping (Scope (Fx acquire)) (Fx fx) =
 -- rethrown after the action, so cancellation still ends the thread. The
 -- nesting depth is tracked, so an inner cleanup does not re-arm the thread
 -- while an outer release is still running.
-withCleanupPhase :: (forall a. IO a -> IO a) -> TVar RunState -> IO a -> IO a
+withCleanupPhase :: forall a. (forall b. IO b -> IO b) -> TVar RunState -> IO a -> IO a
 withCleanupPhase unmask runState action = do
   tid <- myThreadId
   claimed <- atomically (enterCleanup runState tid)
   -- A cancel deferred while this thread was in cleanup is honoured when the
-  -- outermost cleanup exits, so no deferred cancel is ever lost.
+  -- outermost cleanup exits, so no deferred cancel is ever lost. The honour
+  -- is recorded instead of thrown from the 'finally': throwing there would
+  -- discard a stashed foreign exception. The exit decision prefers the
+  -- deferred kill, then the honoured kill, then the action's own outcome.
+  honouredRef <- newIORef False
   let runAction = action `finally` (do
         honoured <- atomically (exitCleanup runState tid)
-        when honoured (throwIO ThreadKilled))
+        writeIORef honouredRef honoured)
   if claimed
     then do
       deferred <- absorbClaimDeferring unmask runState Nothing
-      _ <- runAction
-      case deferred of
-        Just exc -> throwIO exc
-        Nothing -> throwIO ThreadKilled
-    else runAction
+      result <- try runAction :: IO (Either SomeException a)
+      honoured <- readIORef honouredRef
+      either throwIO return (decideClaimedExit honoured deferred result)
+    else do
+      result <- try runAction :: IO (Either SomeException a)
+      honoured <- readIORef honouredRef
+      if honoured
+        then throwIO ThreadKilled
+        else either throwIO return result
 
 -- |
 -- Absorb the claimed kill, deferring other asynchronous exceptions.
