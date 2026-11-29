@@ -158,6 +158,28 @@ mapTransformers ::
   Fx env2 err2 res2
 mapTransformers fn (Fx m) = Fx (fn m)
 
+-- * Async exception policy
+--
+-- Every phase of a run answers asynchronous exceptions the same way.
+-- Cancellation is never lost and never reported as a typed error. In the
+-- body, a kill reaches user IO, and the worker either owns the sweep or
+-- leaves it to the waiter, then posts the kill as a fatal
+-- 'AsyncFxExceptionReason' so the waiter wakes. The sweep claims each
+-- thread while it is still in its body, kills oldest first, and repeats
+-- while it claimed something, so no thread outlives its run. A thread
+-- that enters cleanup first is never killed. Instead it absorbs the
+-- claimed kill, drains the exceptions queued behind it, and runs its
+-- release to completion. The first deferred exception, or 'ThreadKilled'
+-- when there was none, is rethrown after the release, so cancellation
+-- still ends the thread. Nesting depth keeps an inner cleanup from
+-- re-arming the thread while an outer release is still running. The
+-- waiter abandons the run on any outside kill and rethrows asynchronous
+-- kills unchanged. Lifting operations ('runTotalIO', 'runExceptionalIO',
+-- 'liftErr') and 'await' rethrow asynchronous exceptions rather than
+-- mapping them into typed errors. Each kill blocks until delivered, so a
+-- thread parked in an uninterruptible mask or a @safe@ foreign call
+-- delays abandonment until it can be interrupted.
+--
 -- * IO Execution
 
 -------------------------
