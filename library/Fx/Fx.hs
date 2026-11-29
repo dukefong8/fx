@@ -353,8 +353,10 @@ runFxInIO (Fx m) = uninterruptibleMask $ \unmask -> do
 -- no kill can land inside the release.
 --
 -- Each pass claims every thread that is idle at that instant and kills them
--- oldest-first, so the worker stops spawning new work before its children
--- die. When a pass claims nothing but the registry is non-empty, the loop
+-- oldest-first as a promptness heuristic, not a sequence guarantee: a fork
+-- racing teardown is either recorded (hence killed by a later pass) or
+-- refused (when closing), so the barrier holds regardless of kill order.
+-- When a pass claims nothing but the registry is non-empty, the loop
 -- waits in the same transaction for the registry to change instead of
 -- terminating, which catches a thread that leaves cleanup after the pass's
 -- snapshot. The loop only ends on a quiescent registry, so abandoning is
@@ -490,7 +492,12 @@ claimForSweep runState self = do
     then
       if Map.null (Map.delete self (live rs))
         then pure SweepEmpty
-        else pure SweepIdle
+        else do
+          -- Teardown has started even when this pass claims nothing: a fork
+          -- racing the sweep from here on fails into teardown instead of
+          -- being born for the next pass to reap.
+          writeTVar runState rs {closing = True}
+          pure SweepIdle
     else do
       writeTVar runState rs {live = foldl' (\m tid -> Map.adjust (\p -> p {claimState = Claimed}) tid m) (live rs) victims, closing = True}
       pure (SweepPass victims)

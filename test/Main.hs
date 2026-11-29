@@ -4,7 +4,7 @@ import Control.Monad (forever)
 import Control.Monad.Parallel (bindM2)
 import qualified Data.Map.Strict as Map
 import Fx
-import Fx.Fx (RunState (..), Starting (..), registerIntent, registerThread)
+import Fx.Fx (RunState (..), Starting (..), SweepStep (..), claimForSweep, enterCleanup, registerIntent, registerThread)
 import Fx.Scope (decideClaimedExit)
 import Test.Hspec
 import Prelude hiding (choose, IOError)
@@ -984,6 +984,52 @@ main = hspec do
     checkBoom (decideClaimedExit False deferred (Left boom))
     checkDeferred (decideClaimedExit False deferred (Right ()))
     checkThreadKilled (decideClaimedExit False Nothing (Right ()))
+
+  it "unit: sweep sets closing on every non-empty pass" do
+    self <- myThreadId
+    -- Idle pass: everyone in cleanup, nothing to claim. Closing is still
+    -- set, so a body-phase fork from here on fails into teardown instead
+    -- of being born for the next pass to reap.
+    idleState <- newTVarIO (RunState Map.empty 0 False)
+    helper <- forkIO (pure ())
+    atomically $ do
+      _ <- registerIntent idleState
+      registerThread idleState self
+      void (enterCleanup idleState self)
+      _ <- registerIntent idleState
+      registerThread idleState helper
+      void (enterCleanup idleState helper)
+    step <- atomically (claimForSweep idleState self)
+    step `shouldBe` SweepIdle
+    closing <$> readTVarIO idleState `shouldReturn` True
+    -- Empty registry: nothing to do, flag untouched.
+    emptyState <- newTVarIO (RunState Map.empty 0 False)
+    step2 <- atomically (claimForSweep emptyState self)
+    step2 `shouldBe` SweepEmpty
+    closing <$> readTVarIO emptyState `shouldReturn` False
+
+  it "unit: sweep waits for in-flight forks before snapshotting" do
+    self <- myThreadId
+    runState <- newTVarIO (RunState Map.empty 0 False)
+    intent <- atomically (registerIntent runState)
+    intent `shouldBe` Starting
+    -- The intent is never resolved, so the sweep keeps retrying instead of
+    -- snapshotting past it.
+    r <- timeout 100000 (atomically (claimForSweep runState self))
+    r `shouldBe` Nothing
+
+  it "unit: sweep claims oldest-first, never itself" do
+    self <- myThreadId
+    runState <- newTVarIO (RunState Map.empty 0 False)
+    older <- forkIO (pure ())
+    newer <- forkIO (pure ())
+    atomically $ do
+      _ <- registerIntent runState
+      _ <- registerIntent runState
+      registerThread runState older
+      registerThread runState newer
+    step <- atomically (claimForSweep runState self)
+    step `shouldBe` SweepPass [older, newer]
 
 data ReviewAsyncException = ReviewAsyncException String
   deriving stock (Show, Typeable)
