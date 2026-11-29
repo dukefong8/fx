@@ -21,7 +21,10 @@ module Fx.Fx
     enterCleanup,
     exitCleanup,
     claimStateOf,
+    cleanupDepthOf,
     claimForSweep,
+    snapshotRunState,
+    waitForChange,
     deliverClaim,
     claimForCancel,
     awaitQuiescence,
@@ -357,11 +360,12 @@ runFxInIO (Fx m) = uninterruptibleMask $ \unmask -> do
 -- racing teardown is either recorded (hence killed by a later pass) or
 -- refused (when closing), so the barrier holds regardless of kill order.
 -- When a pass claims nothing but the registry is non-empty, the loop
--- waits in the same transaction for the registry to change instead of
--- terminating, which catches a thread that leaves cleanup after the pass's
--- snapshot. The loop only ends on a quiescent registry, so abandoning is
--- also the join: every thread unregisters on death, and the run does not
--- return until all of them have.
+-- waits for the registry to change instead of terminating, which catches
+-- a thread that leaves cleanup after the pass's snapshot. The closing
+-- flag set by the idle pass is committed first: the wait runs in its own
+-- transaction, since a retry would roll the flag back. The loop only ends
+-- on a quiescent registry, so abandoning is also the join: every thread
+-- unregisters on death, and the run does not return until all of them have.
 --
 -- Each kill blocks until delivered, so a thread stuck in an uninterruptible
 -- mask blocks both abandonment return and the remaining kills.
@@ -372,12 +376,18 @@ runFxInIO (Fx m) = uninterruptibleMask $ \unmask -> do
 abandonRun :: TVar RunState -> IO ()
 abandonRun runState = uninterruptibleMask_ do
   self <- myThreadId
-  let loop = join $ atomically $ do
-        step <- claimForSweep runState self
+  let loop = do
+        -- The snapshot is taken in the same transaction as the claim, so
+        -- no registry change can slip between them unobserved: any change
+        -- the sweep has not yet acted on wakes the wait below.
+        (step, snap) <- atomically $ do
+          step <- claimForSweep runState self
+          snap <- snapshotRunState runState
+          pure (step, snap)
         case step of
-          SweepPass victims -> pure (mapM_ (deliverClaim runState) victims >> loop)
-          SweepIdle -> retry
-          SweepEmpty -> pure (pure ())
+          SweepPass victims -> mapM_ (deliverClaim runState) victims >> loop
+          SweepIdle -> atomically (waitForChange runState snap) >> loop
+          SweepEmpty -> pure ()
   loop
 
 -- |
@@ -478,6 +488,14 @@ claimStateOf runState tid = do
   pure (claimState <$> Map.lookup tid (live rs))
 
 -- |
+-- Cleanup nesting depth of a thread, or zero when the thread is not
+-- registered. Read-only: never alters the registry.
+cleanupDepthOf :: TVar RunState -> ThreadId -> STM Int
+cleanupDepthOf runState tid = do
+  rs <- readTVar runState
+  pure (maybe 0 cleanupDepth (Map.lookup tid (live rs)))
+
+-- |
 -- Claim the sweep's victims: every thread still in its body, oldest first.
 -- The caller is never its own victim. Waits for in-flight forks to be
 -- recorded before snapshotting, so a racing fork is always either recorded
@@ -501,6 +519,22 @@ claimForSweep runState self = do
     else do
       writeTVar runState rs {live = foldl' (\m tid -> Map.adjust (\p -> p {claimState = Claimed}) tid m) (live rs) victims, closing = True}
       pure (SweepPass victims)
+
+-- |
+-- Snapshot the registry for change-waiting: live phases and in-flight fork
+-- count. Read-only: never alters the registry.
+snapshotRunState :: TVar RunState -> STM (Map.Map ThreadId ThreadPhase, Int)
+snapshotRunState runState = do
+  rs <- readTVar runState
+  pure (live rs, starting rs)
+
+-- |
+-- Block until the registry differs from a snapshot: a thread unregistered,
+-- a phase changed, or a fork resolved. Read-only: never alters the registry.
+waitForChange :: TVar RunState -> (Map.Map ThreadId ThreadPhase, Int) -> STM ()
+waitForChange runState (liveSnap, startingSnap) = do
+  rs <- readTVar runState
+  unless (live rs /= liveSnap || starting rs /= startingSnap) retry
 
 -- |
 -- Deliver a claimed kill and record the delivery in one uninterruptible

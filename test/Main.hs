@@ -4,7 +4,7 @@ import Control.Monad (forever)
 import Control.Monad.Parallel (bindM2)
 import qualified Data.Map.Strict as Map
 import Fx
-import Fx.Fx (RunState (..), Starting (..), SweepStep (..), claimForSweep, enterCleanup, registerIntent, registerThread)
+import Fx.Fx (RunState (..), Starting (..), SweepStep (..), claimForSweep, enterCleanup, registerIntent, registerThread, snapshotRunState, waitForChange)
 import Fx.Scope (decideClaimedExit)
 import Test.Hspec
 import Prelude hiding (choose, IOError)
@@ -763,7 +763,9 @@ main = hspec do
   it "fork during teardown does not outlive the run" do
     -- A survivor that leaves cleanup after the sweep's final pass tries to
     -- fork: with the closing flag the fork fails into teardown and no child
-    -- is born, so ticks quiesce. Without the flag the children tick detached.
+    -- is born, so ticks quiesce. (A fork attempted from inside cleanup
+    -- instead runs inline; see the fan-out test below.)
+    -- Without the flag the children tick detached.
     -- (In-flight forks need no ticks test: the childReady gate parks them
     -- until registration, so a missed snapshot only parks them and they die
     -- silently instead of ticking either way.)
@@ -833,6 +835,43 @@ main = hspec do
       Left (_ :: SomeException) -> return ()
       Right _ -> expectationFailure "run returned instead of throwing"
     finished <- readIORef finishedRef
+    finished `shouldBe` True
+
+  it "a release that fans out during teardown still completes" do
+    -- A release that runs concurrent work while the run is being abandoned
+    -- used to die: the fan-out fork hit the closing flag and the refusal
+    -- threw ThreadKilled into the release, skipping everything after it.
+    -- A cleanup-phase fork now runs inline instead, so the release runs to
+    -- completion and nothing outlives the run.
+    startedVar <- newEmptyMVar
+    gateVar <- newEmptyMVar
+    finishedRef <- newIORef False
+    let scope :: Scope Void ()
+        scope = do
+          _ <- acquire (pure () :: Fx () Void ())
+          _ <- registerRelease (do
+            runTotalIO $ \_ -> do
+              putMVar startedVar ()
+              takeMVar gateVar
+            void $ bindM2 (\_ _ -> pure ()) (pure ()) (pure ())
+            runTotalIO $ \_ -> writeIORef finishedRef True)
+          pure ()
+        body :: Fx () Void ()
+        body = scoping scope (pure ())
+    resVar <- newEmptyMVar
+    runner <- forkIO ((try (runFx body) :: IO (Either SomeException ())) >>= putMVar resVar)
+    takeMVar startedVar
+    killThread runner
+    -- Let the sweep run its first pass (which sets closing) while the
+    -- release is still gated, so the fan-out provably runs during teardown.
+    threadDelay 100000
+    putMVar gateVar ()
+    res <- timeout 5000000 (takeMVar resVar)
+    case res of
+      Nothing -> expectationFailure "run hung: release never completed"
+      Just (Left (_ :: SomeException)) -> return ()
+      Just (Right _) -> expectationFailure "run returned instead of throwing"
+    finished <- pollUntil 2000000 (readIORef finishedRef)
     finished `shouldBe` True
 
   it "A thread that leaves cleanup during the sweep is killed and releases its outer resource" do
@@ -1030,6 +1069,21 @@ main = hspec do
       registerThread runState newer
     step <- atomically (claimForSweep runState self)
     step `shouldBe` SweepPass [older, newer]
+
+  it "unit: idle sweep waits until the registry changes" do
+    self <- myThreadId
+    runState <- newTVarIO (RunState Map.empty 0 False)
+    atomically $ do
+      _ <- registerIntent runState
+      registerThread runState self
+    snap <- atomically (snapshotRunState runState)
+    -- Nothing changed, so the wait keeps blocking.
+    r <- timeout 100000 (atomically (waitForChange runState snap))
+    r `shouldBe` Nothing
+    -- A phase change wakes it: entering cleanup alters the live map.
+    _ <- forkIO (threadDelay 50000 >> atomically (void (enterCleanup runState self)))
+    r2 <- timeout 1000000 (atomically (waitForChange runState snap))
+    r2 `shouldBe` Just ()
 
 data ReviewAsyncException = ReviewAsyncException String
   deriving stock (Show, Typeable)

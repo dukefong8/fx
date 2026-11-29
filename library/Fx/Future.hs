@@ -88,11 +88,51 @@ async (Fx m) =
     -- intent keeps `starting` non-zero and every abandon of the run waits
     -- forever.
     uninterruptibleMask_ do
+      self <- myThreadId
       intent <- atomically (registerIntent runState)
       case intent of
         -- Teardown has started: fail into it instead of forking a child no
-        -- sweep would ever see.
-        RunClosing -> throwIO ThreadKilled
+        -- sweep would ever see. A cleanup-phase fork (a release fanning
+        -- out) runs inline instead: refusing would abort the release with
+        -- a kill to self, while forking would leave a child for the next
+        -- sweep pass to kill before the release can await it. Inline, the
+        -- release runs to completion and nothing outlives the run.
+        RunClosing -> do
+          depth <- atomically (cleanupDepthOf runState self)
+          if depth > 0
+            then do
+              -- Kept in sync with the child finalize below: death
+              -- classification is identical, with no registry entry to
+              -- remove or consult — any kill observed here is foreign, so
+              -- it is posted as an async fatal.
+              unmask do
+                let inlineCrash stack tids dls = crash stack (self : tids) dls
+                    postInline exc = case fromException exc of
+                      Just (asyncExc :: SomeAsyncException) ->
+                        inlineCrash callStack [] (AsyncFxExceptionReason asyncExc)
+                      Nothing ->
+                        inlineCrash callStack [] (BugFxExceptionReason (Strings.unexpectedException exc))
+                    handleInline exc
+                      | Just ThreadKilled <- fromException exc = postInline exc
+                      | Just (asyncExc :: SomeAsyncException) <- fromException exc =
+                          inlineCrash callStack [] (AsyncFxExceptionReason asyncExc)
+                      | Just errorCall <- fromException exc =
+                          inlineCrash callStack [] (ErrorCallFxExceptionReason errorCall)
+                      | otherwise =
+                          inlineCrash callStack [] (BugFxExceptionReason (Strings.unexpectedException exc))
+                join $
+                  catch
+                    ( do
+                        res <- runExceptT (runReaderT m (FxEnv runIO unmask inlineCrash runState env))
+                        return $ do
+                          atomically (putTMVar futureVar (first Just res))
+                    )
+                    ( \exc -> return $ do
+                        handleInline exc
+                        atomically (putTMVar futureVar (Left Nothing))
+                    )
+              pure (Future Nothing (Compose (readTMVar futureVar)))
+            else throwIO ThreadKilled
         Starting -> do
           tid <- (forkIO $ handle handler do
             takeMVar childReady
