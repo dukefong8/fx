@@ -149,13 +149,14 @@ scoping (Scope (Fx acquire)) (Fx fx) =
 -- rethrown after the action, so cancellation still ends the thread. The
 -- nesting depth is tracked, so an inner cleanup does not re-arm the thread
 -- while an outer release is still running.
-withCleanupPhase :: (forall a. IO a -> IO a) -> TVar [(ThreadId, ThreadPhase)] -> IO a -> IO a
-withCleanupPhase unmask liveThreads action = do
-  claimed <- enterCleanup liveThreads
-  let runAction = action `finally` exitCleanup liveThreads
+withCleanupPhase :: (forall a. IO a -> IO a) -> TVar RunState -> IO a -> IO a
+withCleanupPhase unmask runState action = do
+  tid <- myThreadId
+  claimed <- atomically (enterCleanup runState tid)
+  let runAction = action `finally` (void (atomically (exitCleanup runState tid)))
   if claimed
     then do
-      deferred <- absorbClaimDeferring unmask liveThreads Nothing
+      deferred <- absorbClaimDeferring unmask runState Nothing
       _ <- runAction
       case deferred of
         Just exc -> throwIO exc
@@ -170,12 +171,12 @@ withCleanupPhase unmask liveThreads action = do
 -- others pending, so one could fire inside the release. Keep waiting until
 -- the claimed kill is delivered, then drain the rest, then let the caller
 -- run the release and rethrow the first deferred exception afterwards.
-absorbClaimDeferring :: (forall a. IO a -> IO a) -> TVar [(ThreadId, ThreadPhase)] -> Maybe SomeException -> IO (Maybe SomeException)
-absorbClaimDeferring unmask liveThreads deferred = do
-  outcome <- try (absorbClaim unmask liveThreads) :: IO (Either SomeException ())
+absorbClaimDeferring :: (forall a. IO a -> IO a) -> TVar RunState -> Maybe SomeException -> IO (Maybe SomeException)
+absorbClaimDeferring unmask runState deferred = do
+  outcome <- try (absorbClaim unmask runState) :: IO (Either SomeException ())
   case outcome of
     Right () -> drainPending unmask deferred
-    Left exc -> absorbClaimDeferring unmask liveThreads (deferred <|> Just exc)
+    Left exc -> absorbClaimDeferring unmask runState (deferred <|> Just exc)
 
 -- |
 -- Deliver and defer asynchronous exceptions that are already queued behind

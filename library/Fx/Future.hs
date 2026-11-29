@@ -10,6 +10,7 @@ where
 
 import Fx.Fx
 import Fx.Prelude
+import qualified Data.Map.Strict as Map
 import qualified Fx.Strings as Strings
 import GHC.Stack (callStack)
 
@@ -62,21 +63,15 @@ mapImpl fn (Future tid m) = Future tid (fn m)
 -- To achieve that use `await`.
 async :: Fx env err res -> Fx env err' (Future err res)
 async (Fx m) =
-  Fx $ ReaderT $ \(FxEnv runIO unmask crash live env) -> lift $ do
+  Fx $ ReaderT $ \(FxEnv runIO unmask crash runState env) -> lift $ do
     futureVar <- newEmptyTMVarIO
     childReady <- newEmptyMVar
 
-    let removeThread tid = go
-          where
-            go [] = []
-            go (entry@(t, _) : xs)
-              | t == tid = xs
-              | otherwise = let !xs' = go xs in entry : xs'
-        handler = \case
+    let handler = \case
           ThreadKilled -> do
             self <- myThreadId
-            atomically $ do
-              modifyTVar' live (removeThread self)
+            atomically do
+              _ <- unregisterWithPhase runState self
               void $ tryPutTMVar futureVar (Left Nothing)
           exc -> throwIO exc
     tid <- uninterruptibleMask_ $ do
@@ -85,7 +80,7 @@ async (Fx m) =
         tid <- myThreadId
 
         let childCrash stack tids dls = crash stack (tid : tids) dls
-            unregister = atomically (modifyTVar' live (removeThread tid))
+            removeSelf = atomically (unregister runState tid)
 
             -- Only `ThreadKilled` goes to the outer handler, which ends
             -- the future empty without a fatal failure. Any other
@@ -110,13 +105,13 @@ async (Fx m) =
         finalize <-
           catch
             ( do
-                res <- runExceptT (runReaderT m (FxEnv runIO unmask childCrash live env))
+                res <- runExceptT (runReaderT m (FxEnv runIO unmask childCrash runState env))
                 return $ do
-                  unregister
+                  removeSelf
                   atomically (putTMVar futureVar (first Just res))
             )
             ( \exc -> return $ do
-                unregister
+                removeSelf
                 handle exc
                 atomically (putTMVar futureVar (Left Nothing))
             )
@@ -126,7 +121,7 @@ async (Fx m) =
       -- Registered before releasing `childReady` so the child never runs
       -- ahead of registration. A concurrent abandon snapshot from the waiter
       -- can still land between fork and register and miss the child.
-      atomically (modifyTVar' live ((tid, initialThreadPhase) :))
+      atomically (modifyTVar' runState \rs -> rs {live = Map.insert tid initialThreadPhase (live rs)})
       putMVar childReady ()
       pure tid
 
