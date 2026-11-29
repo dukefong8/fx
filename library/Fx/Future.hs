@@ -134,7 +134,7 @@ async (Fx m) =
               -- Unregistered on the way out of either outcome. The child waits on
               -- `childReady` until the parent has registered it, so unregister
               -- always finds the entry and cleanup cannot precede registration.
-              finalize <-
+              join $
                 catch
                   ( do
                       res <- runExceptT (runReaderT m (FxEnv runIO unmask childCrash runState env))
@@ -147,8 +147,6 @@ async (Fx m) =
                       handlePhase phase exc
                       atomically (putTMVar futureVar (Left Nothing))
                   )
-
-              finalize
             ) `onException` atomically (abortIntent runState)
           -- Record the fork, resolving the announced intent, before releasing
           -- `childReady` so the child never runs ahead of registration. The

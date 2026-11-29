@@ -498,10 +498,13 @@ claimForSweep runState self = do
 -- |
 -- Deliver a claimed kill and record the delivery in one uninterruptible
 -- step. The record is updated, never inserted, and marked even when the
--- send fails, so a claim always reaches 'Delivered'.
+-- send fails, so a claim always reaches 'Delivered'. A kill to the
+-- deliverer itself is rethrown, never swallowed as a send failure.
 deliverClaim :: TVar RunState -> ThreadId -> IO ()
 deliverClaim runState tid = uninterruptibleMask_ do
-  killThread tid `catch` \(_ :: SomeException) -> pure ()
+  killThread tid `catch` \exc -> case fromException exc of
+    Just (_ :: SomeAsyncException) -> throwIO exc
+    Nothing -> pure ()
   atomically (modifyTVar' runState \rs -> rs {live = Map.adjust (\p -> p {claimState = Delivered}) tid (live rs)})
 
 -- |
