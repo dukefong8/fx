@@ -718,6 +718,50 @@ main = hspec do
       Just (Right _) -> expectationFailure "run returned instead of throwing"
       Nothing -> expectationFailure "run did not end: pure loop blocked abandonment"
 
+  it "fork during teardown does not outlive the run" do
+    -- A survivor that leaves cleanup after the sweep's final pass tries to
+    -- fork: with the closing flag the fork fails into teardown and no child
+    -- is born, so ticks quiesce. Without the flag the children tick detached.
+    -- (In-flight forks need no ticks test: the childReady gate parks them
+    -- until registration, so a missed snapshot only parks them and they die
+    -- silently instead of ticking either way.)
+    ticksRef <- newIORef (0 :: Int)
+    startedRef <- newIORef False
+    releasedRef <- newIORef False
+    gateVar <- newEmptyMVar
+    let survivorScope :: Scope Void ()
+        survivorScope = do
+          _ <- acquire (pure () :: Fx () Void ())
+          _ <- registerRelease ((runTotalIO $ \_ -> do
+            writeIORef startedRef True
+            takeMVar gateVar
+            writeIORef releasedRef True) :: Fx () Void ())
+          pure ()
+        tickKid :: Fx () Void ()
+        tickKid = runTotalIO $ \_ -> forever (threadDelay 10000 >> modifyIORef' ticksRef (+ 1))
+        spawnAll :: [Fx () Void ()] -> Fx () Void ()
+        spawnAll [] = pure ()
+        spawnAll (kid : kids) = void $ bindM2 (\_ _ -> pure ()) kid (spawnAll kids)
+        survivor :: Fx () Void ()
+        survivor = scoping survivorScope (pure ()) >> spawnAll (replicate 16 tickKid)
+        body :: Fx () Void ()
+        body = void $ bindM2 (\_ _ -> pure ()) survivor (runTotalIO (\_ -> threadDelay 10000000))
+    resVar <- newEmptyMVar
+    runner <- forkIO ((try (runFx body) :: IO (Either SomeException ())) >>= putMVar resVar)
+    started <- pollUntil 2000000 (readIORef startedRef)
+    started `shouldBe` True
+    killThread runner
+    -- Let the sweep finish while the survivor is still gated, so the fork
+    -- loop provably runs after teardown rather than during it.
+    threadDelay 300000
+    putMVar gateVar ()
+    t1 <- readIORef ticksRef
+    threadDelay 300000
+    t2 <- readIORef ticksRef
+    t2 `shouldBe` t1
+    released <- pollUntil 2000000 (readIORef releasedRef)
+    released `shouldBe` True
+
   it "A thread that leaves cleanup during the sweep is killed and releases its outer resource" do
     -- The sweep re-scans while new threads become claimable, so a child that
     -- exits cleanup mid-sweep is caught in a later pass and its outer release
