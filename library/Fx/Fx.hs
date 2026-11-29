@@ -297,8 +297,10 @@ runFxInIO (Fx m) = uninterruptibleMask $ \unmask -> do
                         Nothing -> crash callStack [] (BugFxExceptionReason (Strings.unexpectedException exc))
                 )
 
-            -- Throw errors or post the result
-            finalize
+            -- The finalize step is a short, non-blocking critical section:
+            -- a kill delivered after the body but before the result or fatal
+            -- is recorded would leave the waiter with neither.
+            uninterruptibleMask_ finalize
         )
         (atomically (unregister runState tid))
 

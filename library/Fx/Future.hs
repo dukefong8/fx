@@ -82,13 +82,18 @@ async (Fx m) =
               _ -> pure ()
             atomically (void (tryPutTMVar futureVar (Left Nothing)))
           exc -> throwIO exc
-    intent <- atomically (registerIntent runState)
-    case intent of
-      -- Teardown has started: fail into it instead of forking a child no
-      -- sweep would ever see.
-      RunClosing -> throwIO ThreadKilled
-      Starting ->
-        uninterruptibleMask_ $ do
+    -- Announce, fork and register under one uninterruptible mask. The sweep
+    -- waits on in-flight intents before snapshotting, so a kill between the
+    -- announcement and the registration must not skip `abortIntent`: a leaked
+    -- intent keeps `starting` non-zero and every abandon of the run waits
+    -- forever.
+    uninterruptibleMask_ do
+      intent <- atomically (registerIntent runState)
+      case intent of
+        -- Teardown has started: fail into it instead of forking a child no
+        -- sweep would ever see.
+        RunClosing -> throwIO ThreadKilled
+        Starting -> do
           tid <- (forkIO $ handle handler do
             takeMVar childReady
             -- Reset the inherited uninterruptible mask after the ready gate, so
@@ -179,11 +184,13 @@ await (Future _ m) =
 -- |
 -- Cancel a future through the claim protocol: kill only a body-phase claim,
 -- defer an in-cleanup target to cleanup exit, and leave an already-claimed
--- target to the sweep that claimed it. Never blocks and never double-kills.
+-- target to the sweep that claimed it. Never double-kills. The kill is
+-- delivered before returning, so a target in an uninterruptible mask can
+-- delay this call.
 cancel :: Future err res -> Fx env err' ()
 cancel (Future Nothing _) = return ()
 cancel (Future (Just tid) _) =
-  Fx $ ReaderT $ \(FxEnv _ _ _ runState _) -> ExceptT $ do
+  Fx $ ReaderT $ \(FxEnv _ _ _ runState _) -> ExceptT $ uninterruptibleMask_ $ do
     action <- atomically (claimForCancel runState tid)
     case action of
       CancelNow -> deliverClaim runState tid >> pure (Right ())

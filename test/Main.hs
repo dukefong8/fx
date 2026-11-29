@@ -891,6 +891,50 @@ main = hspec do
     t2 <- readIORef ticksRef
     t2 `shouldBe` t1
 
+  it "stress: a kill during a fork does not wedge the run" do
+    -- `starting` is the abandon barrier. A kill that lands between announcing
+    -- an intent and recording the child used to leave it non-zero, so every
+    -- later abandon of the run waited forever. The worker forks continuously
+    -- and is killed as soon as it publishes its thread id.
+    let workerBody tidVar = do
+          runTotalIO $ \_ -> myThreadId >>= putMVar tidVar
+          forever $ void $ bindM2 (\_ _ -> pure ()) (pure ()) (pure ())
+        go 0 = pure ()
+        go n = do
+          tidVar <- newEmptyMVar
+          resVar <- newEmptyMVar
+          _ <- forkIO $ (try (runFx (workerBody tidVar)) :: IO (Either SomeException ())) >>= putMVar resVar
+          tid <- takeMVar tidVar
+          killThread tid
+          r <- timeout 1000000 (takeMVar resVar)
+          case r of
+            Nothing -> expectationFailure ("trial " ++ show n ++ " hung")
+            Just _ -> go (n - 1)
+    go (2000 :: Int)
+
+  it "stress: a kill during a cancel does not wedge the run" do
+    -- `cancel` commits the claim before it delivers the kill. A kill between
+    -- those steps used to leave the target claimed but never killed, and the
+    -- sweep waited on it forever. The fast racer completes at 10ms, so the
+    -- killer sweeps delays around that point to hit the cancel window. This
+    -- is a bounded stress probe, not a deterministic schedule.
+    let loser = runTotalIO (\_ -> let go !n = go (n + 1) in go (0 :: Integer))
+        winner = runTotalIO (\_ -> threadDelay 10000)
+        body tidVar = do
+          runTotalIO $ \_ -> myThreadId >>= putMVar tidVar
+          void $ concurrently $ \lift -> lift winner <|> lift loser
+        trial d = do
+          tidVar <- newEmptyMVar
+          resVar <- newEmptyMVar
+          _ <- forkIO $ (try (runFx (body tidVar)) :: IO (Either SomeException ())) >>= putMVar resVar
+          tid <- takeMVar tidVar
+          _ <- forkIO (threadDelay d >> killThread tid)
+          r <- timeout 1000000 (takeMVar resVar)
+          case r of
+            Nothing -> expectationFailure ("hung at delay " ++ show d)
+            Just _ -> pure ()
+    mapM_ trial [10000 .. 10600]
+
 data ReviewAsyncException = ReviewAsyncException String
   deriving stock (Show, Typeable)
 
