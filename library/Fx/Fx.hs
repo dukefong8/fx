@@ -228,12 +228,16 @@ runFxInIO (Fx m) = uninterruptibleMask $ \unmask -> do
 
   workerTid <- forkIO $ do
     takeMVar workerReady
-    tid <- myThreadId
-
-    finalize <-
+    -- Reset the inherited uninterruptible mask after the ready gate, so a
+    -- kill can reach the worker's body: post-registration, so no new race
+    -- with the sweep, and startup stays kill-safe. A plain mask would not
+    -- override the outer uninterruptible state, so restore the ambient.
+    unmask do
+      tid <- myThreadId
       let crash stack tids reason = atomically (writeTQueue fatalErrChan (FxException (tid : tids) reason stack))
           fxEnv = FxEnv unmask unmask crash runState ()
-       in catch
+      finalize <-
+        catch
             ( do
                 resOrVoid <- runExceptT (runReaderT m fxEnv)
                 return $ case resOrVoid of
@@ -267,8 +271,8 @@ runFxInIO (Fx m) = uninterruptibleMask $ \unmask -> do
                     Nothing -> crash callStack [] (BugFxExceptionReason (Strings.unexpectedException exc))
             )
 
-    -- Throw errors or post the result
-    finalize
+      -- Throw errors or post the result
+      finalize
 
   -- Registered by this thread under the entry mask before releasing the
   -- worker, so the worker cannot enter cleanup before registration and the

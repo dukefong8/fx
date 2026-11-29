@@ -366,9 +366,11 @@ main = hspec do
             tid <- myThreadId
             writeIORef workerTidRef (Just tid)
             putMVar startedVar ()
-          -- Hold the body in the masking state it inherited from 'scoping',
-          -- so both queued exceptions stay pending until cleanup.
-          maskedIO_ (takeMVar gateVar)
+          -- Hold the body explicitly masked, so both queued exceptions stay
+          -- pending until cleanup. (The worker no longer inherits an
+          -- uninterruptible mask, so the mask is pinned here instead of
+          -- being assumed from 'scoping'.)
+          runTotalIO (\_ -> uninterruptibleMask_ (takeMVar gateVar))
     runner <- forkIO (runFx (scoping scope body) >> pure ())
     takeMVar startedVar
     Just workerTid <- readIORef workerTidRef
@@ -696,6 +698,26 @@ main = hspec do
       Left exc -> expectationFailure ("Wrong reason: " ++ show exc)
       Right () -> expectationFailure "foreign kill was swallowed"
 
+  it "pure loop child does not block abandonment" do
+    -- A child running pure Fx with no lifts stays killable: the reset mask
+    -- lets the sweep deliver its kill, so the abandoned run ends within the
+    -- bound. On the pre-reset code the sweep's kill never lands and the run
+    -- hangs, which the timeout reports.
+    resVar <- newEmptyMVar
+    let loop :: Fx () Void ()
+        loop = go (0 :: Integer)
+          where go !n = go (n + 1)
+        body :: Fx () Void ()
+        body = void $ bindM2 (\_ _ -> pure ()) loop (runTotalIO (\_ -> threadDelay 10000000))
+    runner <- forkIO ((try (runFx body) :: IO (Either SomeException ())) >>= putMVar resVar)
+    threadDelay 100000
+    killThread runner
+    res <- timeout 5000000 (takeMVar resVar)
+    case res of
+      Just (Left (_ :: SomeException)) -> return ()
+      Just (Right _) -> expectationFailure "run returned instead of throwing"
+      Nothing -> expectationFailure "run did not end: pure loop blocked abandonment"
+
   it "A thread that leaves cleanup during the sweep is killed and releases its outer resource" do
     -- The sweep re-scans while new threads become claimable, so a child that
     -- exits cleanup mid-sweep is caught in a later pass and its outer release
@@ -809,14 +831,6 @@ pollUntil micros check
       if ok
         then return True
         else threadDelay 10000 >> pollUntil (micros - 10000) check
-
--- |
--- Run IO in the current masking state instead of restoring the ambient
--- unmasking policy. Test-only helper for holding a worker in a masked body
--- so queued asynchronous exceptions stay pending until cleanup.
-{-# NOINLINE maskedIO_ #-}
-maskedIO_ :: IO () -> Fx env err ()
-maskedIO_ io = unsafePerformIO io `seq` pure ()
 
 testException :: Fx () Void a -> (FxException -> Bool) -> IO ()
 testException fx validateExc = do

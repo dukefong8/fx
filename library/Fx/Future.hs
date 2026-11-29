@@ -86,56 +86,61 @@ async (Fx m) =
     tid <- uninterruptibleMask_ $ do
       tid <- forkIO $ handle handler do
         takeMVar childReady
-        tid <- myThreadId
+        -- Reset the inherited uninterruptible mask after the ready gate, so
+        -- a kill can reach the child: post-registration, so no new race with
+        -- the sweep, and startup stays kill-safe. A plain mask would not
+        -- override the outer uninterruptible state, so restore the ambient.
+        unmask do
+          tid <- myThreadId
 
-        let childCrash stack tids dls = crash stack (tid : tids) dls
-            removeSelf = atomically (unregister runState tid)
+          let childCrash stack tids dls = crash stack (tid : tids) dls
+              removeSelf = atomically (unregister runState tid)
 
-            -- Death classification is atomic remove-and-report, so the verdict
-            -- never observes a claim committed after the check. A claimed
-            -- kill belongs to the sweep or a deferred cancel and ends the
-            -- future silent. An unclaimed kill is foreign and is posted as
-            -- an async fatal, like any other async. Any other asynchronous
-            -- exception is posted as a fatal failure here, so an awaiter
-            -- sees it instead of an uncaught exception leaving the future
-            -- unfilled.
-            postAsync exc = case fromException exc of
-              Just (asyncExc :: SomeAsyncException) ->
-                childCrash callStack [] (AsyncFxExceptionReason asyncExc)
-              Nothing ->
-                childCrash callStack [] (BugFxExceptionReason (Strings.unexpectedException exc))
-            handlePhase phase exc
-              | Just ThreadKilled <- fromException exc = case phase of
-                  Just Claimed -> pure ()
-                  Just Delivered -> pure ()
-                  _ -> postAsync exc
-              | Just (asyncExc :: SomeAsyncException) <- fromException exc =
+              -- Death classification is atomic remove-and-report, so the verdict
+              -- never observes a claim committed after the check. A claimed
+              -- kill belongs to the sweep or a deferred cancel and ends the
+              -- future silent. An unclaimed kill is foreign and is posted as
+              -- an async fatal, like any other async. Any other asynchronous
+              -- exception is posted as a fatal failure here, so an awaiter
+              -- sees it instead of an uncaught exception leaving the future
+              -- unfilled.
+              postAsync exc = case fromException exc of
+                Just (asyncExc :: SomeAsyncException) ->
                   childCrash callStack [] (AsyncFxExceptionReason asyncExc)
-              | Just errorCall <- fromException exc =
-                  childCrash callStack [] (ErrorCallFxExceptionReason errorCall)
-              | otherwise =
+                Nothing ->
                   childCrash callStack [] (BugFxExceptionReason (Strings.unexpectedException exc))
+              handlePhase phase exc
+                | Just ThreadKilled <- fromException exc = case phase of
+                    Just Claimed -> pure ()
+                    Just Delivered -> pure ()
+                    _ -> postAsync exc
+                | Just (asyncExc :: SomeAsyncException) <- fromException exc =
+                    childCrash callStack [] (AsyncFxExceptionReason asyncExc)
+                | Just errorCall <- fromException exc =
+                    childCrash callStack [] (ErrorCallFxExceptionReason errorCall)
+                | otherwise =
+                    childCrash callStack [] (BugFxExceptionReason (Strings.unexpectedException exc))
 
-        -- Unregistered on the way out of either outcome. The child waits on
-        -- `childReady` until the parent has registered it, so unregister
-        -- always finds the entry and cleanup cannot precede registration.
-        -- A concurrent abandon snapshot from the waiter can still land
-        -- between fork and register and miss the child (best-effort only).
-        finalize <-
-          catch
-            ( do
-                res <- runExceptT (runReaderT m (FxEnv runIO unmask childCrash runState env))
-                return $ do
-                  removeSelf
-                  atomically (putTMVar futureVar (first Just res))
-            )
-            ( \exc -> return $ do
-                phase <- atomically (unregisterWithPhase runState tid)
-                handlePhase phase exc
-                atomically (putTMVar futureVar (Left Nothing))
-            )
+          -- Unregistered on the way out of either outcome. The child waits on
+          -- `childReady` until the parent has registered it, so unregister
+          -- always finds the entry and cleanup cannot precede registration.
+          -- A concurrent abandon snapshot from the waiter can still land
+          -- between fork and register and miss the child (best-effort only).
+          finalize <-
+            catch
+              ( do
+                  res <- runExceptT (runReaderT m (FxEnv runIO unmask childCrash runState env))
+                  return $ do
+                    removeSelf
+                    atomically (putTMVar futureVar (first Just res))
+              )
+              ( \exc -> return $ do
+                  phase <- atomically (unregisterWithPhase runState tid)
+                  handlePhase phase exc
+                  atomically (putTMVar futureVar (Left Nothing))
+              )
 
-        finalize
+          finalize
 
       -- Registered before releasing `childReady` so the child never runs
       -- ahead of registration. A concurrent abandon snapshot from the waiter
