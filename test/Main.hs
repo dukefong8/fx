@@ -2,7 +2,9 @@ module Main where
 
 import Control.Monad (forever)
 import Control.Monad.Parallel (bindM2)
+import qualified Data.Map.Strict as Map
 import Fx
+import Fx.Fx (RunState (..), Starting (..), registerIntent, registerThread)
 import Test.Hspec
 import Prelude hiding (choose, IOError)
 
@@ -263,7 +265,7 @@ main = hspec do
           runTotalIO (\_ -> threadDelay 10000000)
         body :: Fx () Void ()
         body = void $ bindM2 (\_ _ -> pure ()) spinningChild blockingBody
-    runner <- forkIO (runFx (scoping scope body) >> pure ())
+    runner <- forkIO (void (runFx (scoping scope body)))
     takeMVar startedVar
     killThread runner
     -- Cleanup runs on the abandoned run.
@@ -288,7 +290,7 @@ main = hspec do
           pure ()
         body :: Fx () Void ()
         body = pure ()
-    runner <- forkIO (runFx (scoping scope body) >> pure ())
+    runner <- forkIO (void (runFx (scoping scope body)))
     started <- pollUntil 2000000 (readIORef startedRef)
     started `shouldBe` True
     killThread runner
@@ -315,7 +317,7 @@ main = hspec do
           pure (a, b)
         body :: Fx (Int, Int) String ()
         body = pure ()
-    runner <- forkIO (runFx (exposeErr (scoping chained body) :: Fx () Void (Either String ())) >> pure ())
+    runner <- forkIO (void (runFx (exposeErr (scoping chained body) :: Fx () Void (Either String ()))))
     started <- pollUntil 2000000 (readIORef startedRef)
     started `shouldBe` True
     killThread runner
@@ -337,7 +339,7 @@ main = hspec do
             uninterruptibleMask_ do
               putMVar startedVar ()
               takeMVar gateVar
-    runner <- forkIO (runFx (scoping scope body) >> pure ())
+    runner <- forkIO (void (runFx (scoping scope body)))
     takeMVar startedVar
     killThread runner
     -- Let the sweep claim the worker and send the kill while it is masked,
@@ -371,7 +373,7 @@ main = hspec do
           -- uninterruptible mask, so the mask is pinned here instead of
           -- being assumed from 'scoping'.)
           runTotalIO (\_ -> uninterruptibleMask_ (takeMVar gateVar))
-    runner <- forkIO (runFx (scoping scope body) >> pure ())
+    runner <- forkIO (void (runFx (scoping scope body)))
     takeMVar startedVar
     Just workerTid <- readIORef workerTidRef
     -- 'throwTo' blocks until delivery, so queue the first exception from a
@@ -411,7 +413,7 @@ main = hspec do
           -- Hold the body explicitly masked, so both queued kills stay
           -- pending until cleanup.
           runTotalIO (\_ -> uninterruptibleMask_ (takeMVar gateVar))
-    runner <- forkIO (runFx (scoping scope body) >> pure ())
+    runner <- forkIO (void (runFx (scoping scope body)))
     takeMVar startedVar
     Just workerTid <- readIORef workerTidRef
     -- 'throwTo' blocks until delivery, so queue a foreign 'ThreadKilled'
@@ -452,7 +454,7 @@ main = hspec do
           pure ()
         body :: Fx () Void ()
         body = pure ()
-    forkIO (runFx (scoping scope body) >> pure ()) >> pure ()
+    void (forkIO (void (runFx (scoping scope body))))
     started <- pollUntil 2000000 (readIORef startedRef)
     started `shouldBe` True
     Just workerTid <- readIORef workerTidRef
@@ -486,7 +488,7 @@ main = hspec do
           pure ()
         body :: Fx () Void ()
         body = pure ()
-    runner <- forkIO (runFx (scoping outer body) >> pure ())
+    runner <- forkIO (void (runFx (scoping outer body)))
     takeMVar tailStartedVar
     killThread runner
     threadDelay 50000
@@ -934,6 +936,21 @@ main = hspec do
             Nothing -> expectationFailure ("hung at delay " ++ show d)
             Just _ -> pure ()
     mapM_ trial [10000 .. 10600]
+
+  -- Unit tests for the RunState protocol. These run against test-local
+  -- copies of the Fx.* modules (see the test suite's hs-source-dirs), so
+  -- they use fabricated registries and never touch a live run. No public
+  -- API change is needed to pin the transitions.
+  it "unit: fork intent announces and resolves" do
+    runState <- newTVarIO (RunState Map.empty 0 False)
+    intent <- atomically (registerIntent runState)
+    intent `shouldBe` Starting
+    s1 <- starting <$> readTVarIO runState
+    s1 `shouldBe` 1
+    tid <- myThreadId
+    atomically (registerThread runState tid)
+    s2 <- starting <$> readTVarIO runState
+    s2 `shouldBe` 0
 
 data ReviewAsyncException = ReviewAsyncException String
   deriving stock (Show, Typeable)
