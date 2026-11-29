@@ -580,6 +580,64 @@ main = hspec do
     released <- pollUntil 2000000 (readIORef childReleasedRef)
     released `shouldBe` True
 
+  it "sync worker death sweeps children and runs their releases" do
+    -- A dead worker must not leave its children running even when it dies
+    -- of a sync exception: the waiter sweeps before throwing the fatal.
+    ticksRef <- newIORef (0 :: Int)
+    childReleasedRef <- newIORef False
+    let childScope :: Scope Void ()
+        childScope = do
+          _ <- acquire (pure () :: Fx () Void ())
+          _ <- registerRelease (runTotalIO (\_ -> writeIORef childReleasedRef True) :: Fx () Void ())
+          pure ()
+        spin :: Fx () Void ()
+        spin = scoping childScope $ runTotalIO $ \_ -> forever (threadDelay 10000 >> modifyIORef' ticksRef (+ 1))
+        body :: Fx () Void ()
+        body = void $ bindM2 (\_ _ -> pure ()) spin (runTotalIO (\_ -> threadDelay 100000) >> fail "boom")
+    resVar <- newEmptyMVar
+    _ <- forkIO $ (try (runFx body) :: IO (Either FxException ())) >>= putMVar resVar
+    res <- takeMVar resVar
+    case res of
+      Left (FxException _ (ErrorCallFxExceptionReason _) _) -> return ()
+      Left exc -> expectationFailure ("Wrong exception: " ++ show exc)
+      Right () -> expectationFailure "error was swallowed"
+    t1 <- readIORef ticksRef
+    threadDelay 300000
+    t2 <- readIORef ticksRef
+    t2 `shouldBe` t1
+    released <- pollUntil 2000000 (readIORef childReleasedRef)
+    released `shouldBe` True
+
+  it "child-posted fatal sweeps siblings and runs their releases" do
+    -- A fatal posted by one child must take down a spinning sibling too,
+    -- with its release, even though the worker itself never dies first.
+    ticksRef <- newIORef (0 :: Int)
+    siblingReleasedRef <- newIORef False
+    let siblingScope :: Scope Void ()
+        siblingScope = do
+          _ <- acquire (pure () :: Fx () Void ())
+          _ <- registerRelease (runTotalIO (\_ -> writeIORef siblingReleasedRef True) :: Fx () Void ())
+          pure ()
+        sibling :: Fx () Void ()
+        sibling = scoping siblingScope $ runTotalIO $ \_ -> forever (threadDelay 10000 >> modifyIORef' ticksRef (+ 1))
+        fatalChild :: Fx () Void ()
+        fatalChild = runTotalIO (\_ -> threadDelay 100000 >> error "boom")
+        body :: Fx () Void ()
+        body = void $ bindM2 (\_ _ -> pure ()) sibling (void $ bindM2 (\_ _ -> pure ()) fatalChild (runTotalIO (\_ -> threadDelay 5000000)))
+    resVar <- newEmptyMVar
+    _ <- forkIO $ (try (runFx body) :: IO (Either FxException ())) >>= putMVar resVar
+    res <- takeMVar resVar
+    case res of
+      Left (FxException _ (UncaughtExceptionFxExceptionReason _) _) -> return ()
+      Left exc -> expectationFailure ("Wrong exception: " ++ show exc)
+      Right () -> expectationFailure "fatal was swallowed"
+    t1 <- readIORef ticksRef
+    threadDelay 300000
+    t2 <- readIORef ticksRef
+    t2 `shouldBe` t1
+    released <- pollUntil 2000000 (readIORef siblingReleasedRef)
+    released `shouldBe` True
+
   it "A thread that leaves cleanup during the sweep is killed and releases its outer resource" do
     -- The sweep re-scans while new threads become claimable, so a child that
     -- exits cleanup mid-sweep is caught in a later pass and its outer release

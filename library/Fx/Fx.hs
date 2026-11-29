@@ -257,8 +257,9 @@ runFxInIO (Fx m) = uninterruptibleMask $ \unmask -> do
                   -- rethrow) is what wakes the waiter, so this stays a `crash`.
                   Just (asyncExc :: SomeAsyncException) -> do
                     owned <- atomically (takeSweepOwnership runState tid)
-                    when owned (abandonRun runState)
+                    -- Post before sweeping, so a sweep defect cannot hide the failure.
                     crash callStack [] (AsyncFxExceptionReason asyncExc)
+                    when owned (abandonRun runState)
                   Nothing -> case fromException exc of
                     -- Catch calls to `error`.
                     Just (errorCall :: ErrorCall) -> crash callStack [] (ErrorCallFxExceptionReason errorCall)
@@ -275,18 +276,21 @@ runFxInIO (Fx m) = uninterruptibleMask $ \unmask -> do
   atomically (modifyTVar' runState \rs -> rs {live = Map.insert workerTid initialThreadPhase (live rs)})
   putMVar workerReady ()
 
-  -- Wait for fatal error or result
-  join $
+  -- Wait for fatal error or result. A fatal is swept before it is thrown,
+  -- so sync worker death and child-posted fatals leave no orphans. The
+  -- throw itself stays outside the waiter catch, so sweeping never masks
+  -- the failure it reports.
+  outcome <-
     catch
       ( unmask $
           atomically $
             asum
               [ do
                   fatalErr <- readTQueue fatalErrChan
-                  return $ throwIO fatalErr,
+                  return $ Left fatalErr,
                 do
                   res <- readTMVar resVar
-                  return $ return res
+                  return $ Right res
               ]
       )
       ( \(exc :: SomeException) -> do
@@ -299,6 +303,11 @@ runFxInIO (Fx m) = uninterruptibleMask $ \unmask -> do
             Nothing ->
               throwIO (FxException [] (BugFxExceptionReason (Strings.failedWaitingForFinalResult exc)) callStack)
       )
+  case outcome of
+    Left fatalErr -> do
+      abandonRun runState
+      throwIO fatalErr
+    Right res -> pure res
 
 -- |
 -- Terminate the threads of an abandoned run.
