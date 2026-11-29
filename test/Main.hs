@@ -389,6 +389,45 @@ main = hspec do
     finished <- pollUntil 2000000 (readIORef finishedRef)
     finished `shouldBe` True
 
+  it "Abandoned run absorbs a foreign ThreadKilled ahead of the claimed kill" do
+    startedVar <- newEmptyMVar
+    helperGo <- newEmptyMVar
+    gateVar <- newEmptyMVar
+    finishedRef <- newIORef False
+    workerTidRef <- newIORef Nothing
+    let scope :: Scope Void ()
+        scope = do
+          _ <- acquire (pure () :: Fx () Void ())
+          _ <- registerRelease ((runTotalIO $ \_ -> do
+            threadDelay 100000
+            writeIORef finishedRef True) :: Fx () Void ())
+          pure ()
+        body :: Fx () Void ()
+        body = do
+          runTotalIO $ \_ -> do
+            tid <- myThreadId
+            writeIORef workerTidRef (Just tid)
+            putMVar startedVar ()
+          -- Hold the body explicitly masked, so both queued kills stay
+          -- pending until cleanup.
+          runTotalIO (\_ -> uninterruptibleMask_ (takeMVar gateVar))
+    runner <- forkIO (runFx (scoping scope body) >> pure ())
+    takeMVar startedVar
+    Just workerTid <- readIORef workerTidRef
+    -- 'throwTo' blocks until delivery, so queue a foreign 'ThreadKilled'
+    -- from a helper thread and let it park while the worker is masked.
+    _ <- forkIO $ do
+      putMVar helperGo ()
+      throwTo workerTid ThreadKilled
+    takeMVar helperGo
+    threadDelay 200000
+    killThread runner
+    -- Let the sweep claim the worker and queue its kill behind the foreign one.
+    threadDelay 50000
+    putMVar gateVar ()
+    finished <- pollUntil 2000000 (readIORef finishedRef)
+    finished `shouldBe` True
+
   it "An async exception during a release leaves the release running" do
     startedRef <- newIORef False
     finishedRef <- newIORef False
