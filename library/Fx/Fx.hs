@@ -7,9 +7,24 @@ module Fx.Fx
     FxExceptionReason (..),
     ThreadPhase (..),
     ClaimState (..),
+    RunState (..),
+    Starting (..),
+    CancelAction (..),
+    SweepStep (..),
     initialThreadPhase,
+    registerIntent,
+    abortIntent,
+    registerThread,
+    unregister,
+    unregisterWithPhase,
+    takeSweepOwnership,
     enterCleanup,
     exitCleanup,
+    claimStateOf,
+    claimForSweep,
+    deliverClaim,
+    claimForCancel,
+    awaitQuiescence,
     absorbClaim,
 
     -- * Execution
@@ -35,6 +50,7 @@ module Fx.Fx
 where
 
 import Fx.Prelude
+import qualified Data.Map.Strict as Map
 import qualified Fx.Strings as Strings
 import GHC.Stack (CallStack, HasCallStack, callStack, prettyCallStack)
 
@@ -55,14 +71,51 @@ data ClaimState
 --
 -- Cleanup nesting depth and abandonment claim state are tracked separately
 -- so recording kill delivery never clobbers the active cleanup depth.
+-- A deferred cancel request waits for the outermost cleanup to exit.
 data ThreadPhase = ThreadPhase
   { cleanupDepth :: !Int,
-    claimState :: !ClaimState
+    claimState :: !ClaimState,
+    cancelPending :: !Bool
   }
   deriving stock (Eq, Show)
 
 initialThreadPhase :: ThreadPhase
-initialThreadPhase = ThreadPhase 0 Unclaimed
+initialThreadPhase = ThreadPhase 0 Unclaimed False
+
+-- |
+-- Registry of the current run: live threads with their lifecycle phase,
+-- in-flight forks not yet recorded, and whether teardown has started.
+data RunState = RunState
+  { live :: !(Map.Map ThreadId ThreadPhase),
+    starting :: !Int,
+    closing :: !Bool
+  }
+  deriving stock (Eq, Show)
+
+-- |
+-- Answer of a fork intent: proceed with the fork or fail into teardown.
+data Starting
+  = Starting
+  | RunClosing
+  deriving stock (Eq, Show)
+
+-- |
+-- Answer of a cancel request: kill now, honour at cleanup exit, hands off
+-- to the sweep, or the target is already gone.
+data CancelAction
+  = CancelNow
+  | CancelDeferred
+  | CancelHandled
+  | CancelGone
+  deriving stock (Eq, Show)
+
+-- |
+-- Answer of a sweep scan: victims claimed, threads to wait for, or nothing left.
+data SweepStep
+  = SweepPass [ThreadId]
+  | SweepIdle
+  | SweepEmpty
+  deriving stock (Eq, Show)
 
 -- |
 -- Runtime and application environment.
@@ -77,7 +130,7 @@ data FxEnv env
       -- | Threads forked by the current run with their lifecycle phase.
       -- 'abandonRun' claims a thread when its cleanup depth is zero before
       -- sending a kill, and records delivery afterward.
-      (TVar [(ThreadId, ThreadPhase)])
+      (TVar RunState)
       -- | User environment.
       env
 
@@ -192,88 +245,101 @@ runFxInIO :: (HasCallStack) => Fx () Void res -> IO res
 runFxInIO (Fx m) = uninterruptibleMask $ \unmask -> do
   fatalErrChan <- newTQueueIO
   resVar <- newEmptyTMVarIO
-  liveThreads <- newTVarIO []
+  runState <- newTVarIO (RunState Map.empty 0 False)
   workerReady <- newEmptyMVar
 
   workerTid <- forkIO $ do
     takeMVar workerReady
-    tid <- myThreadId
-
-    finalize <-
+    -- Reset the inherited uninterruptible mask after the ready gate, so a
+    -- kill can reach the worker's body: post-registration, so no new race
+    -- with the sweep, and startup stays kill-safe. A plain mask would not
+    -- override the outer uninterruptible state, so restore the ambient.
+    unmask do
+      tid <- myThreadId
       let crash stack tids reason = atomically (writeTQueue fatalErrChan (FxException (tid : tids) reason stack))
-          fxEnv = FxEnv unmask unmask crash liveThreads ()
-       in catch
-            ( do
-                resOrVoid <- runExceptT (runReaderT m fxEnv)
-                return $ case resOrVoid of
-                  Right res -> atomically (putTMVar resVar res)
-                  Left a ->
-                    catch
-                      ( do
-                          _ <- evaluate a
-                          crash callStack [] (BugFxExceptionReason "Unexpected void")
-                      )
-                      (\errorCall -> crash callStack [] (ErrorCallFxExceptionReason errorCall))
-            )
-            ( \exc -> return $
-                case fromException exc of
-                  -- An asynchronous exception that reached the worker, e.g. a
-                  -- kill during unmasked user IO. If the registry entry is
-                  -- still unclaimed, this worker drops itself and owns the
-                  -- sweep, so children of the run do not outlive it. If the
-                  -- sweep already claimed it, the waiter is abandoning the run
-                  -- and sweeps the remaining threads itself. The post (not a
-                  -- rethrow) is what wakes the waiter, so this stays a `crash`.
-                  Just (asyncExc :: SomeAsyncException) -> do
-                    owned <- atomically do
-                      entries <- readTVar liveThreads
-                      case lookup tid entries of
-                        Just (ThreadPhase 0 Unclaimed) -> do
-                          writeTVar liveThreads (filter ((/= tid) . fst) entries)
-                          pure True
-                        _ -> pure False
-                    when owned (abandonRun liveThreads)
-                    crash callStack [] (AsyncFxExceptionReason asyncExc)
-                  Nothing -> case fromException exc of
-                    -- Catch calls to `error`.
-                    Just (errorCall :: ErrorCall) -> crash callStack [] (ErrorCallFxExceptionReason errorCall)
-                    -- Anything else is a defect we could miss.
-                    Nothing -> crash callStack [] (BugFxExceptionReason (Strings.unexpectedException exc))
-            )
+          fxEnv = FxEnv unmask unmask crash runState ()
+      -- Unregister on every death path via one top-level finally, so a
+      -- corpse entry can never hang the abandon barrier.
+      finally
+        ( do
+            finalize <-
+              catch
+                ( do
+                    resOrVoid <- runExceptT (runReaderT m fxEnv)
+                    return $ case resOrVoid of
+                      Right res -> atomically (putTMVar resVar res)
+                      Left a ->
+                        catch
+                          ( do
+                              _ <- evaluate a
+                              crash callStack [] (BugFxExceptionReason "Unexpected void")
+                          )
+                          (\errorCall -> crash callStack [] (ErrorCallFxExceptionReason errorCall))
+                )
+                ( \exc -> return $
+                    case fromException exc of
+                      -- An asynchronous exception that reached the worker, e.g. a
+                      -- kill during unmasked user IO. If the registry entry is
+                      -- still unclaimed, this worker drops itself and owns the
+                      -- sweep, so children of the run do not outlive it. If the
+                      -- sweep already claimed it, the waiter is abandoning the run
+                      -- and sweeps the remaining threads itself. The post (not a
+                      -- rethrow) is what wakes the waiter, so this stays a `crash`.
+                      Just (asyncExc :: SomeAsyncException) -> do
+                        owned <- atomically (takeSweepOwnership runState tid)
+                        -- Post before sweeping, so a sweep defect cannot hide the failure.
+                        crash callStack [] (AsyncFxExceptionReason asyncExc)
+                        when owned (abandonRun runState)
+                      Nothing -> case fromException exc of
+                        -- Catch calls to `error`.
+                        Just (errorCall :: ErrorCall) -> crash callStack [] (ErrorCallFxExceptionReason errorCall)
+                        -- Anything else is a defect we could miss.
+                        Nothing -> crash callStack [] (BugFxExceptionReason (Strings.unexpectedException exc))
+                )
 
-    -- Throw errors or post the result
-    finalize
+            -- Throw errors or post the result
+            finalize
+        )
+        (atomically (unregister runState tid))
 
   -- Registered by this thread under the entry mask before releasing the
   -- worker, so the worker cannot enter cleanup before registration and the
   -- sweep cannot miss it between fork and its first instruction.
-  atomically (modifyTVar' liveThreads ((workerTid, initialThreadPhase) :))
+  atomically (modifyTVar' runState \rs -> rs {live = Map.insert workerTid initialThreadPhase (live rs)})
   putMVar workerReady ()
 
-  -- Wait for fatal error or result
-  join $
+  -- Wait for fatal error or result. A fatal is swept before it is thrown,
+  -- so sync worker death and child-posted fatals leave no orphans. The
+  -- throw itself stays outside the waiter catch, so sweeping never masks
+  -- the failure it reports.
+  outcome <-
     catch
       ( unmask $
           atomically $
             asum
               [ do
                   fatalErr <- readTQueue fatalErrChan
-                  return $ throwIO fatalErr,
+                  return $ Left fatalErr,
                 do
                   res <- readTMVar resVar
-                  return $ return res
+                  return $ Right res
               ]
       )
       ( \(exc :: SomeException) -> do
           -- The waiter was abandoned from outside or failed unexpectedly.
           -- Kill the worker's threads before leaving so none outlive the run.
-          abandonRun liveThreads
+          abandonRun runState
           case fromException exc of
             Just (_ :: SomeAsyncException) ->
               throwIO exc
             Nothing ->
               throwIO (FxException [] (BugFxExceptionReason (Strings.failedWaitingForFinalResult exc)) callStack)
       )
+  case outcome of
+    Left fatalErr -> do
+      abandonRun runState
+      throwIO fatalErr
+    Right res -> pure res
 
 -- |
 -- Terminate the threads of an abandoned run.
@@ -286,10 +352,12 @@ runFxInIO (Fx m) = uninterruptibleMask $ \unmask -> do
 --
 -- Each pass claims every thread that is idle at that instant and kills them
 -- oldest-first, so the worker stops spawning new work before its children
--- die. A pass repeats while it claimed something, which catches a thread
--- that leaves cleanup during the sweep. A thread that leaves cleanup after
--- the final pass's snapshot can still escape, the same best-effort limit as
--- a child that registers after a snapshot.
+-- die. When a pass claims nothing but the registry is non-empty, the loop
+-- waits in the same transaction for the registry to change instead of
+-- terminating, which catches a thread that leaves cleanup after the pass's
+-- snapshot. The loop only ends on a quiescent registry, so abandoning is
+-- also the join: every thread unregisters on death, and the run does not
+-- return until all of them have.
 --
 -- Each kill blocks until delivered, so a thread stuck in an uninterruptible
 -- mask blocks both abandonment return and the remaining kills.
@@ -297,44 +365,73 @@ runFxInIO (Fx m) = uninterruptibleMask $ \unmask -> do
 -- A @safe@ foreign call is not interruptible while it runs, so a thread
 -- blocked in one delays abandonment until the call returns. Use an
 -- interruptible foreign call for operations that must be cancellable.
-abandonRun :: TVar [(ThreadId, ThreadPhase)] -> IO ()
-abandonRun liveThreads = uninterruptibleMask_ sweep
-  where
-    sweep = do
-      victims <- atomically $ do
-        entries <- readTVar liveThreads
-        let (victims, entries') = claimSweep entries
-        unless (null victims) (writeTVar liveThreads entries')
-        pure victims
-      unless (null victims) $ do
-        forM_ victims \tid -> do
-          killThread tid `catch` \(_ :: SomeException) -> pure ()
-          atomically (modifyTVar' liveThreads (updatePhase tid (\p -> p {claimState = Delivered})))
-        sweep
+abandonRun :: TVar RunState -> IO ()
+abandonRun runState = uninterruptibleMask_ do
+  self <- myThreadId
+  let loop = join $ atomically $ do
+        step <- claimForSweep runState self
+        case step of
+          SweepPass victims -> pure (mapM_ (deliverClaim runState) victims >> loop)
+          SweepIdle -> retry
+          SweepEmpty -> pure (pure ())
+  loop
 
 -- |
--- Select a sweep's victims, oldest first, and return the registry with
--- their claims committed. Runs in a single pass: victims accumulate
--- oldest-first already because the input is newest-first, while the
--- surviving entries must be flipped back to preserve registry order.
-claimSweep :: [(ThreadId, ThreadPhase)] -> ([ThreadId], [(ThreadId, ThreadPhase)])
-claimSweep = go [] []
-  where
-    go victims rest [] = (victims, reverse rest)
-    go victims rest (entry@(tid, phase) : xs) =
-      case phase of
-        ThreadPhase 0 Unclaimed ->
-          let !claimed = phase {claimState = Claimed}
-           in go (tid : victims) ((tid, claimed) : rest) xs
-        _ -> go victims (entry : rest) xs
+-- Announce a fork before forking, so a concurrent sweep waits for the
+-- child to be recorded instead of snapshotting past it. 'Starting' means
+-- the fork may proceed, 'RunClosing' means teardown has started and the
+-- forker must fail into it instead of forking.
+registerIntent :: TVar RunState -> STM Starting
+registerIntent runState = do
+  rs <- readTVar runState
+  if closing rs
+    then pure RunClosing
+    else do
+      writeTVar runState rs {starting = starting rs + 1}
+      pure Starting
 
-updatePhase :: ThreadId -> (ThreadPhase -> ThreadPhase) -> [(ThreadId, ThreadPhase)] -> [(ThreadId, ThreadPhase)]
-updatePhase tid f = go
-  where
-    go [] = []
-    go (entry@(t, p) : xs)
-      | t == tid = let !p' = f p in (t, p') : xs
-      | otherwise = let !xs' = go xs in entry : xs'
+-- |
+-- Withdraw a fork intent announced with 'registerIntent' when the fork
+-- itself throws, so a sweep never waits on a child that will never arrive.
+abortIntent :: TVar RunState -> STM ()
+abortIntent runState = modifyTVar' runState \rs -> rs {starting = starting rs - 1}
+
+-- |
+-- Record a forked thread, resolving the intent announced with
+-- 'registerIntent'. Never rejects: a rejected parked child would be
+-- unkillable, so the check lives before the fork instead.
+registerThread :: TVar RunState -> ThreadId -> STM ()
+registerThread runState tid =
+  modifyTVar' runState \rs -> rs {starting = starting rs - 1, live = Map.insert tid initialThreadPhase (live rs)}
+
+-- |
+-- Remove a thread from the registry.
+unregister :: TVar RunState -> ThreadId -> STM ()
+unregister runState tid = modifyTVar' runState \rs -> rs {live = Map.delete tid (live rs)}
+
+-- |
+-- Atomically remove a thread and report its claim state, so death
+-- classification never observes a claim committed after the check.
+unregisterWithPhase :: TVar RunState -> ThreadId -> STM (Maybe ClaimState)
+unregisterWithPhase runState tid = do
+  rs <- readTVar runState
+  case Map.lookup tid (live rs) of
+    Nothing -> pure Nothing
+    Just phase -> do
+      writeTVar runState rs {live = Map.delete tid (live rs)}
+      pure (Just (claimState phase))
+
+-- |
+-- Remove the sweep owner from the registry when it is still unclaimed, so
+-- the owner never ends up as its own victim.
+takeSweepOwnership :: TVar RunState -> ThreadId -> STM Bool
+takeSweepOwnership runState tid = do
+  rs <- readTVar runState
+  case Map.lookup tid (live rs) of
+    Just (ThreadPhase 0 Unclaimed _) -> do
+      writeTVar runState rs {live = Map.delete tid (live rs)}
+      pure True
+    _ -> pure False
 
 -- |
 -- Enter the cleanup phase for the current thread.
@@ -342,23 +439,98 @@ updatePhase tid f = go
 -- Returns 'True' when an abandon claim was already committed for this
 -- thread at cleanup entry. The caller must then absorb the kill before
 -- running its release.
-enterCleanup :: TVar [(ThreadId, ThreadPhase)] -> IO Bool
-enterCleanup liveThreads = do
-  tid <- myThreadId
-  atomically do
-    entries <- readTVar liveThreads
-    case lookup tid entries of
-      Just (ThreadPhase depth claim) -> do
-        writeTVar liveThreads (updatePhase tid (\p -> p {cleanupDepth = depth + 1}) entries)
-        pure (depth == 0 && claim == Claimed)
-      Nothing -> pure False
+enterCleanup :: TVar RunState -> ThreadId -> STM Bool
+enterCleanup runState tid = do
+  rs <- readTVar runState
+  case Map.lookup tid (live rs) of
+    Just (ThreadPhase depth claim pending) -> do
+      writeTVar runState rs {live = Map.insert tid (ThreadPhase (depth + 1) claim pending) (live rs)}
+      pure (depth == 0 && claim == Claimed)
+    Nothing -> pure False
 
 -- |
 -- Leave one level of the cleanup phase.
-exitCleanup :: TVar [(ThreadId, ThreadPhase)] -> IO ()
-exitCleanup liveThreads = do
-  tid <- myThreadId
-  atomically (modifyTVar' liveThreads (updatePhase tid (\p -> p {cleanupDepth = max 0 (cleanupDepth p - 1)})))
+--
+-- Returns 'True' when a cancel was deferred while this thread was in
+-- cleanup and the outermost cleanup just exited. The caller must then
+-- raise the kill itself, so a deferred cancel is never lost.
+exitCleanup :: TVar RunState -> ThreadId -> STM Bool
+exitCleanup runState tid = do
+  rs <- readTVar runState
+  case Map.lookup tid (live rs) of
+    Just (ThreadPhase depth claim pending) -> do
+      let depth' = max 0 (depth - 1)
+          honoured = depth' == 0 && pending
+          phase' = ThreadPhase depth' (if honoured then Delivered else claim) False
+      writeTVar runState rs {live = Map.insert tid phase' (live rs)}
+      pure honoured
+    Nothing -> pure False
+
+-- |
+-- Report the claim state of a thread without removing it.
+claimStateOf :: TVar RunState -> ThreadId -> STM (Maybe ClaimState)
+claimStateOf runState tid = do
+  rs <- readTVar runState
+  pure (claimState <$> Map.lookup tid (live rs))
+
+-- |
+-- Claim the sweep's victims: every thread still in its body, oldest first.
+-- The caller is never its own victim. Waits for in-flight forks to be
+-- recorded before snapshotting, so a racing fork is always either recorded
+-- (hence killed) or refused (when closing). Sets 'closing' without ever
+-- gating on it, so teardown stays observable.
+claimForSweep :: TVar RunState -> ThreadId -> STM SweepStep
+claimForSweep runState self = do
+  rs <- readTVar runState
+  when (starting rs /= 0) retry
+  let victims = [tid | (tid, ThreadPhase 0 Unclaimed _) <- Map.toAscList (live rs), tid /= self]
+  if null victims
+    then
+      if Map.null (Map.delete self (live rs))
+        then pure SweepEmpty
+        else pure SweepIdle
+    else do
+      writeTVar runState rs {live = foldl' (\m tid -> Map.adjust (\p -> p {claimState = Claimed}) tid m) (live rs) victims, closing = True}
+      pure (SweepPass victims)
+
+-- |
+-- Deliver a claimed kill and record the delivery in one uninterruptible
+-- step. The record is updated, never inserted, and marked even when the
+-- send fails, so a claim always reaches 'Delivered'.
+deliverClaim :: TVar RunState -> ThreadId -> IO ()
+deliverClaim runState tid = uninterruptibleMask_ do
+  killThread tid `catch` \(_ :: SomeException) -> pure ()
+  atomically (modifyTVar' runState \rs -> rs {live = Map.adjust (\p -> p {claimState = Delivered}) tid (live rs)})
+
+-- |
+-- Route a cancel through the claim protocol. Never blocks and never
+-- double-kills: only a body-phase claim kills now, an in-cleanup target
+-- defers to cleanup exit, and an already-claimed target is left to the
+-- sweep that claimed it.
+claimForCancel :: TVar RunState -> ThreadId -> STM CancelAction
+claimForCancel runState tid = do
+  rs <- readTVar runState
+  case Map.lookup tid (live rs) of
+    Nothing -> pure CancelGone
+    Just (ThreadPhase depth claim _) -> case claim of
+      Claimed -> pure CancelHandled
+      Delivered -> pure CancelHandled
+      Unclaimed
+        | depth == 0 -> do
+            writeTVar runState rs {live = Map.insert tid (ThreadPhase 0 Claimed False) (live rs)}
+            pure CancelNow
+        | otherwise -> do
+            writeTVar runState rs {live = Map.insert tid (ThreadPhase depth Unclaimed True) (live rs)}
+            pure CancelDeferred
+
+-- |
+-- Wait for registry quiescence without touching it: no claims, no closing.
+-- Stays off success and typed-error paths so fire-and-forget children keep
+-- their contract.
+awaitQuiescence :: TVar RunState -> STM ()
+awaitQuiescence runState = do
+  rs <- readTVar runState
+  unless (Map.null (live rs) && starting rs == 0) retry
 
 -- |
 -- Wait for the claimed kill and swallow it, so the following release runs
@@ -366,21 +538,28 @@ exitCleanup liveThreads = do
 --
 -- The wait runs unmasked: the kill is delivered by the sweep's 'killThread',
 -- which blocks until delivery, and the sweep then records 'Delivered'.
-absorbClaim :: (forall a. IO a -> IO a) -> TVar [(ThreadId, ThreadPhase)] -> IO ()
-absorbClaim unmask liveThreads = do
+-- A swallowed 'ThreadKilled' is rechecked against the registry: only the
+-- claimed kill may stand in for it, a foreign kill is rethrown so the
+-- release never runs under a mistaken absorb.
+absorbClaim :: (forall a. IO a -> IO a) -> TVar RunState -> IO ()
+absorbClaim unmask runState = do
   tid <- myThreadId
   catch
     ( unmask $
         atomically do
-          entries <- readTVar liveThreads
-          case lookup tid entries of
-            Just (ThreadPhase _ Delivered) -> pure ()
+          rs <- readTVar runState
+          case Map.lookup tid (live rs) of
+            Just (ThreadPhase _ Delivered _) -> pure ()
             Nothing -> pure ()
             _ -> retry
     )
     ( \(exc :: SomeException) ->
         case fromException exc of
-          Just ThreadKilled -> pure ()
+          Just ThreadKilled -> do
+            delivered <- atomically (claimStateOf runState tid)
+            case delivered of
+              Just Delivered -> pure ()
+              _ -> throwIO exc
           Nothing -> throwIO exc
     )
 

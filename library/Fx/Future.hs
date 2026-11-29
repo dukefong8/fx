@@ -62,75 +62,96 @@ mapImpl fn (Future tid m) = Future tid (fn m)
 -- To achieve that use `await`.
 async :: Fx env err res -> Fx env err' (Future err res)
 async (Fx m) =
-  Fx $ ReaderT $ \(FxEnv runIO unmask crash live env) -> lift $ do
+  Fx $ ReaderT $ \(FxEnv runIO unmask crash runState env) -> lift $ do
     futureVar <- newEmptyTMVarIO
     childReady <- newEmptyMVar
 
-    let removeThread tid = go
-          where
-            go [] = []
-            go (entry@(t, _) : xs)
-              | t == tid = xs
-              | otherwise = let !xs' = go xs in entry : xs'
+    let postAsync self exc = case fromException exc of
+          Just (asyncExc :: SomeAsyncException) -> crash callStack [self] (AsyncFxExceptionReason asyncExc)
+          Nothing -> crash callStack [self] (BugFxExceptionReason (Strings.unexpectedException exc))
         handler = \case
           ThreadKilled -> do
             self <- myThreadId
-            atomically $ do
-              modifyTVar' live (removeThread self)
-              void $ tryPutTMVar futureVar (Left Nothing)
+            phase <- atomically (unregisterWithPhase runState self)
+            -- The inner path already classified the kills it observed, so an
+            -- entry still present here means the kill landed outside that
+            -- scope. A claimed kill is the sweep's or a deferred cancel's:
+            -- silent. An unclaimed kill is foreign: post it as an async fatal.
+            case phase of
+              Just Unclaimed -> postAsync self (toException ThreadKilled)
+              _ -> pure ()
+            atomically (void (tryPutTMVar futureVar (Left Nothing)))
           exc -> throwIO exc
-    tid <- uninterruptibleMask_ $ do
-      tid <- forkIO $ handle handler do
-        takeMVar childReady
-        tid <- myThreadId
+    intent <- atomically (registerIntent runState)
+    case intent of
+      -- Teardown has started: fail into it instead of forking a child no
+      -- sweep would ever see.
+      RunClosing -> throwIO ThreadKilled
+      Starting ->
+        uninterruptibleMask_ $ do
+          tid <- (forkIO $ handle handler do
+            takeMVar childReady
+            -- Reset the inherited uninterruptible mask after the ready gate, so
+            -- a kill can reach the child: post-registration, so no new race with
+            -- the sweep, and startup stays kill-safe. A plain mask would not
+            -- override the outer uninterruptible state, so restore the ambient.
+            unmask do
+              tid <- myThreadId
 
-        let childCrash stack tids dls = crash stack (tid : tids) dls
-            unregister = atomically (modifyTVar' live (removeThread tid))
+              let childCrash stack tids dls = crash stack (tid : tids) dls
+                  removeSelf = atomically (unregister runState tid)
 
-            -- Only `ThreadKilled` goes to the outer handler, which ends
-            -- the future empty without a fatal failure. Any other
-            -- asynchronous exception is posted as a fatal failure here,
-            -- so an awaiter sees it instead of an uncaught exception
-            -- leaving the future unfilled.
-            handle exc
-              | Just ThreadKilled <- fromException exc =
-                  throwIO exc
-              | Just (asyncExc :: SomeAsyncException) <- fromException exc =
-                  childCrash callStack [] (AsyncFxExceptionReason asyncExc)
-              | Just errorCall <- fromException exc =
-                  childCrash callStack [] (ErrorCallFxExceptionReason errorCall)
-              | otherwise =
-                  childCrash callStack [] (BugFxExceptionReason (Strings.unexpectedException exc))
+                  -- Death classification is atomic remove-and-report, so the verdict
+                  -- never observes a claim committed after the check. A claimed
+                  -- kill belongs to the sweep or a deferred cancel and ends the
+                  -- future silent. An unclaimed kill is foreign and is posted as
+                  -- an async fatal, like any other async. Any other asynchronous
+                  -- exception is posted as a fatal failure here, so an awaiter
+                  -- sees it instead of an uncaught exception leaving the future
+                  -- unfilled.
+                  postAsync exc = case fromException exc of
+                    Just (asyncExc :: SomeAsyncException) ->
+                      childCrash callStack [] (AsyncFxExceptionReason asyncExc)
+                    Nothing ->
+                      childCrash callStack [] (BugFxExceptionReason (Strings.unexpectedException exc))
+                  handlePhase phase exc
+                    | Just ThreadKilled <- fromException exc = case phase of
+                        Just Claimed -> pure ()
+                        Just Delivered -> pure ()
+                        _ -> postAsync exc
+                    | Just (asyncExc :: SomeAsyncException) <- fromException exc =
+                        childCrash callStack [] (AsyncFxExceptionReason asyncExc)
+                    | Just errorCall <- fromException exc =
+                        childCrash callStack [] (ErrorCallFxExceptionReason errorCall)
+                    | otherwise =
+                        childCrash callStack [] (BugFxExceptionReason (Strings.unexpectedException exc))
 
-        -- Unregistered on the way out of either outcome. The child waits on
-        -- `childReady` until the parent has registered it, so unregister
-        -- always finds the entry and cleanup cannot precede registration.
-        -- A concurrent abandon snapshot from the waiter can still land
-        -- between fork and register and miss the child (best-effort only).
-        finalize <-
-          catch
-            ( do
-                res <- runExceptT (runReaderT m (FxEnv runIO unmask childCrash live env))
-                return $ do
-                  unregister
-                  atomically (putTMVar futureVar (first Just res))
-            )
-            ( \exc -> return $ do
-                unregister
-                handle exc
-                atomically (putTMVar futureVar (Left Nothing))
-            )
+              -- Unregistered on the way out of either outcome. The child waits on
+              -- `childReady` until the parent has registered it, so unregister
+              -- always finds the entry and cleanup cannot precede registration.
+              finalize <-
+                catch
+                  ( do
+                      res <- runExceptT (runReaderT m (FxEnv runIO unmask childCrash runState env))
+                      return $ do
+                        removeSelf
+                        atomically (putTMVar futureVar (first Just res))
+                  )
+                  ( \exc -> return $ do
+                      phase <- atomically (unregisterWithPhase runState tid)
+                      handlePhase phase exc
+                      atomically (putTMVar futureVar (Left Nothing))
+                  )
 
-        finalize
-
-      -- Registered before releasing `childReady` so the child never runs
-      -- ahead of registration. A concurrent abandon snapshot from the waiter
-      -- can still land between fork and register and miss the child.
-      atomically (modifyTVar' live ((tid, initialThreadPhase) :))
-      putMVar childReady ()
-      pure tid
-
-    return $ Future (Just tid) $ Compose $ readTMVar futureVar
+              finalize
+            ) `onException` atomically (abortIntent runState)
+          -- Record the fork, resolving the announced intent, before releasing
+          -- `childReady` so the child never runs ahead of registration. The
+          -- sweep waits on in-flight intents before snapshotting, so a fork
+          -- racing teardown is either recorded (hence killed) or refused.
+          atomically (registerThread runState tid)
+          putMVar childReady ()
+          pure (Future (Just tid) (Compose (readTMVar futureVar)))
 
 -- |
 -- Block until the future completes either with a result or an error.
@@ -155,6 +176,15 @@ await (Future _ m) =
                   fail "Thread crashed with uncaught exception waiting for result."
           )
 
+-- |
+-- Cancel a future through the claim protocol: kill only a body-phase claim,
+-- defer an in-cleanup target to cleanup exit, and leave an already-claimed
+-- target to the sweep that claimed it. Never blocks and never double-kills.
 cancel :: Future err res -> Fx env err' ()
 cancel (Future Nothing _) = return ()
-cancel (Future (Just tid) _) = runTotalIO (\_ -> killThread tid `catch` \(_ :: SomeException) -> return ())
+cancel (Future (Just tid) _) =
+  Fx $ ReaderT $ \(FxEnv _ _ _ runState _) -> ExceptT $ do
+    action <- atomically (claimForCancel runState tid)
+    case action of
+      CancelNow -> deliverClaim runState tid >> pure (Right ())
+      _ -> pure (Right ())

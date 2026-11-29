@@ -366,9 +366,11 @@ main = hspec do
             tid <- myThreadId
             writeIORef workerTidRef (Just tid)
             putMVar startedVar ()
-          -- Hold the body in the masking state it inherited from 'scoping',
-          -- so both queued exceptions stay pending until cleanup.
-          maskedIO_ (takeMVar gateVar)
+          -- Hold the body explicitly masked, so both queued exceptions stay
+          -- pending until cleanup. (The worker no longer inherits an
+          -- uninterruptible mask, so the mask is pinned here instead of
+          -- being assumed from 'scoping'.)
+          runTotalIO (\_ -> uninterruptibleMask_ (takeMVar gateVar))
     runner <- forkIO (runFx (scoping scope body) >> pure ())
     takeMVar startedVar
     Just workerTid <- readIORef workerTidRef
@@ -580,6 +582,217 @@ main = hspec do
     released <- pollUntil 2000000 (readIORef childReleasedRef)
     released `shouldBe` True
 
+  it "sync worker death sweeps children and runs their releases" do
+    -- A dead worker must not leave its children running even when it dies
+    -- of a sync exception: the waiter sweeps before throwing the fatal.
+    ticksRef <- newIORef (0 :: Int)
+    childReleasedRef <- newIORef False
+    let childScope :: Scope Void ()
+        childScope = do
+          _ <- acquire (pure () :: Fx () Void ())
+          _ <- registerRelease (runTotalIO (\_ -> writeIORef childReleasedRef True) :: Fx () Void ())
+          pure ()
+        spin :: Fx () Void ()
+        spin = scoping childScope $ runTotalIO $ \_ -> forever (threadDelay 10000 >> modifyIORef' ticksRef (+ 1))
+        body :: Fx () Void ()
+        body = void $ bindM2 (\_ _ -> pure ()) spin (runTotalIO (\_ -> threadDelay 100000) >> fail "boom")
+    resVar <- newEmptyMVar
+    _ <- forkIO $ (try (runFx body) :: IO (Either FxException ())) >>= putMVar resVar
+    res <- takeMVar resVar
+    case res of
+      Left (FxException _ (ErrorCallFxExceptionReason _) _) -> return ()
+      Left exc -> expectationFailure ("Wrong exception: " ++ show exc)
+      Right () -> expectationFailure "error was swallowed"
+    t1 <- readIORef ticksRef
+    threadDelay 300000
+    t2 <- readIORef ticksRef
+    t2 `shouldBe` t1
+    released <- pollUntil 2000000 (readIORef childReleasedRef)
+    released `shouldBe` True
+
+  it "child-posted fatal sweeps siblings and runs their releases" do
+    -- A fatal posted by one child must take down a spinning sibling too,
+    -- with its release, even though the worker itself never dies first.
+    ticksRef <- newIORef (0 :: Int)
+    siblingReleasedRef <- newIORef False
+    let siblingScope :: Scope Void ()
+        siblingScope = do
+          _ <- acquire (pure () :: Fx () Void ())
+          _ <- registerRelease (runTotalIO (\_ -> writeIORef siblingReleasedRef True) :: Fx () Void ())
+          pure ()
+        sibling :: Fx () Void ()
+        sibling = scoping siblingScope $ runTotalIO $ \_ -> forever (threadDelay 10000 >> modifyIORef' ticksRef (+ 1))
+        fatalChild :: Fx () Void ()
+        fatalChild = runTotalIO (\_ -> threadDelay 100000 >> error "boom")
+        body :: Fx () Void ()
+        body = void $ bindM2 (\_ _ -> pure ()) sibling (void $ bindM2 (\_ _ -> pure ()) fatalChild (runTotalIO (\_ -> threadDelay 5000000)))
+    resVar <- newEmptyMVar
+    _ <- forkIO $ (try (runFx body) :: IO (Either FxException ())) >>= putMVar resVar
+    res <- takeMVar resVar
+    case res of
+      Left (FxException _ (UncaughtExceptionFxExceptionReason _) _) -> return ()
+      Left exc -> expectationFailure ("Wrong exception: " ++ show exc)
+      Right () -> expectationFailure "fatal was swallowed"
+    t1 <- readIORef ticksRef
+    threadDelay 300000
+    t2 <- readIORef ticksRef
+    t2 `shouldBe` t1
+    released <- pollUntil 2000000 (readIORef siblingReleasedRef)
+    released `shouldBe` True
+
+  it "cancelled loser lets its in-flight release finish" do
+    -- The racer cancels the loser while it runs its release. The cancel
+    -- defers to cleanup exit instead of blocking on delivery, so the run
+    -- ends before the release completes, and the release still runs to
+    -- completion afterwards. On the pre-claim code the canceller blocks on
+    -- delivery until the backstop opens the gate, which the late flag records.
+    finishedRef <- newIORef False
+    backstopRef <- newIORef False
+    gateVar <- newEmptyMVar
+    _ <- forkIO (threadDelay 5000000 >> do
+      f <- readIORef finishedRef
+      if f then pure () else writeIORef backstopRef True >> putMVar gateVar ())
+    let loserScope :: Scope Void ()
+        loserScope = do
+          _ <- acquire (pure () :: Fx () Void ())
+          _ <- registerRelease ((runTotalIO $ \_ -> do
+            takeMVar gateVar
+            writeIORef finishedRef True) :: Fx () Void ())
+          pure ()
+        loser :: Fx () Void ()
+        loser = scoping loserScope (pure ())
+        winner :: Fx () Void ()
+        winner = runTotalIO (\_ -> threadDelay 200000)
+        body :: Fx () Void ()
+        body = concurrently $ \lift -> lift winner <|> lift loser
+    resVar <- newEmptyMVar
+    _ <- forkIO $ (try (runFx body) :: IO (Either FxException ())) >>= putMVar resVar
+    res <- takeMVar resVar
+    case res of
+      Left exc -> expectationFailure ("run failed: " ++ show exc)
+      Right () -> return ()
+    late <- readIORef backstopRef
+    late `shouldBe` False
+    putMVar gateVar ()
+    finished <- pollUntil 2000000 (readIORef finishedRef)
+    finished `shouldBe` True
+
+  it "foreign ThreadKilled to a child surfaces as async" do
+    -- A ThreadKilled that no sweep or cancel claimed is not teardown: the
+    -- run fails with the async reason instead of the crashed-future bug.
+    childTidVar <- newEmptyMVar
+    let child :: Fx () SomeException ()
+        child = do
+          runTotalIO (\_ -> myThreadId >>= putMVar childTidVar)
+          runTotalIO (\_ -> threadDelay 5000000)
+        body :: Fx () Void ()
+        body = void $ bindM2 (\_ _ -> pure ()) (absorbErr (const ()) child) (runTotalIO (\_ -> threadDelay 300000))
+    resVar <- newEmptyMVar
+    _ <- forkIO $ (try (runFx body) :: IO (Either FxException ())) >>= putMVar resVar
+    childTid <- takeMVar childTidVar
+    threadDelay 100000
+    throwTo childTid ThreadKilled
+    res <- takeMVar resVar
+    case res of
+      Left (FxException _ (AsyncFxExceptionReason _) _) -> return ()
+      Left exc -> expectationFailure ("Wrong reason: " ++ show exc)
+      Right () -> expectationFailure "foreign kill was swallowed"
+
+  it "pure loop child does not block abandonment" do
+    -- A child running pure Fx with no lifts stays killable: the reset mask
+    -- lets the sweep deliver its kill, so the abandoned run ends within the
+    -- bound. On the pre-reset code the sweep's kill never lands and the run
+    -- hangs, which the timeout reports.
+    resVar <- newEmptyMVar
+    let loop :: Fx () Void ()
+        loop = go (0 :: Integer)
+          where go !n = go (n + 1)
+        body :: Fx () Void ()
+        body = void $ bindM2 (\_ _ -> pure ()) loop (runTotalIO (\_ -> threadDelay 10000000))
+    runner <- forkIO ((try (runFx body) :: IO (Either SomeException ())) >>= putMVar resVar)
+    threadDelay 100000
+    killThread runner
+    res <- timeout 5000000 (takeMVar resVar)
+    case res of
+      Just (Left (_ :: SomeException)) -> return ()
+      Just (Right _) -> expectationFailure "run returned instead of throwing"
+      Nothing -> expectationFailure "run did not end: pure loop blocked abandonment"
+
+  it "fork during teardown does not outlive the run" do
+    -- A survivor that leaves cleanup after the sweep's final pass tries to
+    -- fork: with the closing flag the fork fails into teardown and no child
+    -- is born, so ticks quiesce. Without the flag the children tick detached.
+    -- (In-flight forks need no ticks test: the childReady gate parks them
+    -- until registration, so a missed snapshot only parks them and they die
+    -- silently instead of ticking either way.)
+    ticksRef <- newIORef (0 :: Int)
+    startedRef <- newIORef False
+    releasedRef <- newIORef False
+    gateVar <- newEmptyMVar
+    let survivorScope :: Scope Void ()
+        survivorScope = do
+          _ <- acquire (pure () :: Fx () Void ())
+          _ <- registerRelease ((runTotalIO $ \_ -> do
+            writeIORef startedRef True
+            takeMVar gateVar
+            writeIORef releasedRef True) :: Fx () Void ())
+          pure ()
+        tickKid :: Fx () Void ()
+        tickKid = runTotalIO $ \_ -> forever (threadDelay 10000 >> modifyIORef' ticksRef (+ 1))
+        spawnAll :: [Fx () Void ()] -> Fx () Void ()
+        spawnAll [] = pure ()
+        spawnAll (kid : kids) = void $ bindM2 (\_ _ -> pure ()) kid (spawnAll kids)
+        survivor :: Fx () Void ()
+        survivor = scoping survivorScope (pure ()) >> spawnAll (replicate 16 tickKid)
+        body :: Fx () Void ()
+        body = void $ bindM2 (\_ _ -> pure ()) survivor (runTotalIO (\_ -> threadDelay 10000000))
+    resVar <- newEmptyMVar
+    runner <- forkIO ((try (runFx body) :: IO (Either SomeException ())) >>= putMVar resVar)
+    started <- pollUntil 2000000 (readIORef startedRef)
+    started `shouldBe` True
+    killThread runner
+    -- Let the sweep finish while the survivor is still gated, so the fork
+    -- loop provably runs after teardown rather than during it.
+    threadDelay 300000
+    putMVar gateVar ()
+    t1 <- readIORef ticksRef
+    threadDelay 300000
+    t2 <- readIORef ticksRef
+    t2 `shouldBe` t1
+    released <- pollUntil 2000000 (readIORef releasedRef)
+    released `shouldBe` True
+
+  it "abandon joins releases" do
+    -- Abandoning does not return until an in-flight release has run to
+    -- completion: finished is already true the moment the abandoned run
+    -- throws, with no polling. Before the joining loop the waiter returned
+    -- while the release was still gated.
+    startedRef <- newIORef False
+    finishedRef <- newIORef False
+    gateVar <- newEmptyMVar
+    let scope :: Scope Void ()
+        scope = do
+          _ <- acquire (pure () :: Fx () Void ())
+          _ <- registerRelease ((runTotalIO $ \_ -> do
+            writeIORef startedRef True
+            takeMVar gateVar
+            writeIORef finishedRef True) :: Fx () Void ())
+          pure ()
+        body :: Fx () Void ()
+        body = scoping scope (pure ())
+    resVar <- newEmptyMVar
+    runner <- forkIO ((try (runFx body) :: IO (Either SomeException ())) >>= putMVar resVar)
+    started <- pollUntil 2000000 (readIORef startedRef)
+    started `shouldBe` True
+    killThread runner
+    _ <- forkIO (threadDelay 500000 >> putMVar gateVar ())
+    res <- takeMVar resVar
+    case res of
+      Left (_ :: SomeException) -> return ()
+      Right _ -> expectationFailure "run returned instead of throwing"
+    finished <- readIORef finishedRef
+    finished `shouldBe` True
+
   it "A thread that leaves cleanup during the sweep is killed and releases its outer resource" do
     -- The sweep re-scans while new threads become claimable, so a child that
     -- exits cleanup mid-sweep is caught in a later pass and its outer release
@@ -693,14 +906,6 @@ pollUntil micros check
       if ok
         then return True
         else threadDelay 10000 >> pollUntil (micros - 10000) check
-
--- |
--- Run IO in the current masking state instead of restoring the ambient
--- unmasking policy. Test-only helper for holding a worker in a masked body
--- so queued asynchronous exceptions stay pending until cleanup.
-{-# NOINLINE maskedIO_ #-}
-maskedIO_ :: IO () -> Fx env err ()
-maskedIO_ io = unsafePerformIO io `seq` pure ()
 
 testException :: Fx () Void a -> (FxException -> Bool) -> IO ()
 testException fx validateExc = do
