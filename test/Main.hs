@@ -556,16 +556,16 @@ main = hspec do
     runner <- forkIO (try @ReviewAsyncException (runFx body) >>= putMVar resVar)
     takeMVar secondEnteredVar
     throwTo runner (ReviewAsyncException "three-acquire")
+    res <- timeout 2000000 (takeMVar resVar)
+    case res of
+      Nothing -> expectationFailure "blocked second acquire was not killed promptly"
+      Just (Right ()) -> expectationFailure "async was swallowed"
+      Just (Left (ReviewAsyncException "three-acquire")) -> pure ()
+      Just (Left exc) -> expectationFailure ("Unexpected exception: " ++ show exc)
     released <- pollUntil 2000000 (readIORef firstReleasedRef)
     released `shouldBe` True
     thirdRan <- readIORef thirdRanRef
     thirdRan `shouldBe` False
-    res <- timeout 2000000 (takeMVar resVar)
-    case res of
-      Just (Left (ReviewAsyncException "three-acquire")) -> pure ()
-      Just (Right ()) -> expectationFailure "async was swallowed"
-      Just (Left exc) -> expectationFailure ("Unexpected exception: " ++ show exc)
-      Nothing -> expectationFailure "blocked second acquire was not killed promptly"
 
   it "Custom async in a future child surfaces with the async reason" do
     -- A non-ThreadKilled asynchronous exception must still fill the future,
