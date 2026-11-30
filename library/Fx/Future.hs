@@ -55,11 +55,11 @@ mapImpl fn (Future tid m) = Future tid (fn m)
 -- Normal errors (the explicit @err@ parameter) will only propagate
 -- if you use `await` at some point.
 --
--- __Warning:__
--- It is your responsibility to ensure that the whole future executes
--- before the running `Fx` finishes.
--- Otherwise you will lose the environment in scope of which the future executes.
--- To achieve that use `await`.
+-- A child future is owned by the run. When the run returns normally, any
+-- live child is marked runtime-owned and canceled; a release already in
+-- progress is allowed to finish after the run returns. The run does not wait
+-- for that release. Await the future if you need its result, or if its
+-- release must finish before the run returns.
 async :: Fx env err res -> Fx env err' (Future err res)
 async (Fx m) =
   Fx $ ReaderT $ \(FxEnv runIO unmask crash runState env) -> lift $ do

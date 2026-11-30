@@ -284,6 +284,32 @@ main = hspec do
     secondSample <- readIORef ticksRef
     firstSample `shouldBe` secondSample
 
+  it "Unawaited child future is canceled when the run returns" do
+    ticksRef <- newIORef (0 :: Int)
+    releasedRef <- newIORef False
+    let scope :: InternalScope.Scope Void ()
+        scope = do
+          _ <- InternalScope.acquire (pure () :: Internal.Fx () Void ())
+          _ <- InternalScope.registerRelease
+            ( (Internal.runTotalIO $ \_ -> writeIORef releasedRef True) :: Internal.Fx () Void ()
+            )
+          pure ()
+        child :: Internal.Fx () Void ()
+        child =
+          InternalScope.scoping scope $
+            Internal.runTotalIO $ \_ -> forever (threadDelay 10000 >> modifyIORef' ticksRef (+ 1))
+        body :: Internal.Fx () Void ()
+        body = do
+          _ <- async child
+          Internal.runTotalIO $ \_ -> threadDelay 100000
+    Internal.runFxInIO body
+    released <- pollUntil 2000000 (readIORef releasedRef)
+    released `shouldBe` True
+    firstSample <- readIORef ticksRef
+    threadDelay 300000
+    secondSample <- readIORef ticksRef
+    secondSample `shouldBe` firstSample
+
   it "Abandoned run lets an in-flight release finish" do
     startedRef <- newIORef False
     finishedRef <- newIORef False

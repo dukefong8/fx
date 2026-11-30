@@ -206,6 +206,10 @@ mapTransformers fn (Fx m) = Fx (fn m)
 -- interruptible point, or the resource can leak if that acquire is killed.
 -- The runtime has no release action to run until the acquire returns.
 --
+-- A normal run return marks and cancels every live child, then returns
+-- without joining its release. A release already in progress finishes after
+-- the run returns. Abandonment and failure join instead.
+--
 -- A @safe@ foreign call is not interruptible while it runs, so a thread
 -- blocked in one delays its own deliverer and the join.
 --
@@ -318,14 +322,21 @@ runFxInIO (Fx m) = uninterruptibleMask $ \unmask -> do
               throwIO (FxException [] (BugFxExceptionReason (Strings.failedWaitingForFinalResult exc)) callStack)
       )
   -- The run is over: no new fork may be recorded into this registry. Mark
-  -- it closed so a leaked post-run fork fails loudly instead of silently
-  -- detaching into a dead registry.
-  atomically (modifyTVar' runState \rs -> rs {closed = True})
+  -- it closed after the final cancellation pass, so a leaked post-run fork
+  -- fails loudly instead of silently detaching into a dead registry.
   case outcome of
     Left fatalErr -> do
       abandonRun runState
+      atomically (modifyTVar' runState \rs -> rs {closed = True})
       throwIO fatalErr
-    Right res -> pure res
+    Right res -> do
+      -- A normal return still owns every live future. Mark and cancel them
+      -- so no child outlives the run. Do not join them: a release that is
+      -- already running is allowed to finish after the run returns, which
+      -- is the cancellation contract the racer test pins.
+      cancelChildren runState
+      atomically (modifyTVar' runState \rs -> rs {closed = True})
+      pure res
 
 -- |
 -- Terminate the threads of an abandoned run.
@@ -352,6 +363,18 @@ abandonRun runState = uninterruptibleMask_ do
             atomically (waitForChange runState snap)
             loop
   loop
+
+-- |
+-- Mark and cancel every live thread without joining it. The normal success
+-- path uses this so an unawaited future cannot outlive the run, while a
+-- release already in progress can finish after the run returns.
+cancelChildren :: TVar RunState -> IO ()
+cancelChildren runState = uninterruptibleMask_ do
+  self <- myThreadId
+  targets <- atomically (claimForSweep runState self)
+  case targets of
+    Nothing -> pure ()
+    Just victims -> mapM_ (forkDeliver "fx-cancel-child" runState) victims
 
 -- |
 -- Announce a fork before forking, so a concurrent sweep waits for the
