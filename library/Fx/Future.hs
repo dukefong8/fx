@@ -100,7 +100,10 @@ async (Fx m) =
         -- out) runs inline instead: refusing would abort the release with
         -- a kill to self, while forking would leave a child for the next
         -- sweep pass to kill before the release can await it. Inline, the
-        -- release runs to completion and nothing outlives the run.
+        -- release runs to completion and nothing outlives the run. This is
+        -- sequential, so a fan-out that depends on true concurrency (e.g. a
+        -- race with a timeout) can stall instead of completing; keep
+        -- teardown-time fan-outs to parallel joins.
         RunClosing -> do
           depth <- atomically (cleanupDepthOf runState self)
           if depth > 0

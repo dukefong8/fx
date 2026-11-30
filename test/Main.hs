@@ -52,12 +52,18 @@ main = hspec do
     result `shouldBe` 2
 
   it "Racing kills the losing thread" do
-    -- Test that the losing thread is actually killed
+    -- Test that the losing thread is actually killed. The fast action waits
+    -- for the slow action to start, so the race is decided only after the
+    -- loser is parked in its delay: no sleep is needed to hit the kill, and
+    -- the killed flag is polled with a bound instead of guessed with a
+    -- fixed delay.
     completedRef <- newIORef False
     killedRef <- newIORef False
+    startedVar <- newEmptyMVar
 
     let slowAction = do
           runTotalIO $ \_ -> do
+            putMVar startedVar ()
             catch
               (threadDelay 5000000 >> writeIORef completedRef True)
               ( \case
@@ -67,6 +73,7 @@ main = hspec do
           return (1 :: Int)
 
     let fastAction = do
+          runTotalIO $ \_ -> takeMVar startedVar
           return (2 :: Int)
 
     -- Race them using concurrently
@@ -76,15 +83,12 @@ main = hspec do
     -- The fast action should win
     result `shouldBe` 2
 
-    -- Give a moment for the kill signal to be processed
-    threadDelay 100000
-
     -- The slow action should NOT have completed normally
     completed <- readIORef completedRef
     completed `shouldBe` False
 
     -- The slow action should have been killed
-    killed <- readIORef killedRef
+    killed <- pollUntil 2000000 (readIORef killedRef)
     killed `shouldBe` True
 
   it "Scope releases on body typed error" do
@@ -746,7 +750,10 @@ main = hspec do
     -- A child running pure Fx with no lifts stays killable: the reset mask
     -- lets the sweep deliver its kill, so the abandoned run ends within the
     -- bound. On the pre-reset code the sweep's kill never lands and the run
-    -- hangs, which the timeout reports.
+    -- hangs, which the timeout reports. The loop must allocate: GHC only
+    -- polls async exceptions at allocation points, so a truly
+    -- allocation-free loop (e.g. 'forever (pure ())') stays unkillable even
+    -- with the reset, and no killable test could be written for it.
     resVar <- newEmptyMVar
     let loop :: Fx () Void ()
         loop = go (0 :: Integer)
