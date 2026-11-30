@@ -26,8 +26,9 @@ module Fx.Fx
     snapshotRunState,
     waitForChange,
     deliverClaim,
+    forkDeliver,
     claimForCancel,
-    unclaimForCancel,
+    unclaimClaim,
     absorbClaim,
     recheckAbsorb,
 
@@ -379,8 +380,9 @@ runFxInIO (Fx m) = uninterruptibleMask $ \unmask -> do
 -- on a quiescent registry, so abandoning is also the join: every thread
 -- unregisters on death, and the run does not return until all of them have.
 --
--- Each kill blocks until delivered, so a thread stuck in an uninterruptible
--- mask blocks both abandonment return and the remaining kills.
+-- Each victim is delivered by its own private thread, so a target that
+-- cannot accept a kill delays only its own reaping; the join still waits for
+-- it, but the other victims are reaped and their releases run.
 --
 -- A @safe@ foreign call is not interruptible while it runs, so a thread
 -- blocked in one delays abandonment until the call returns. Use an
@@ -397,7 +399,7 @@ abandonRun runState = uninterruptibleMask_ do
           snap <- snapshotRunState runState
           pure (step, snap)
         case step of
-          SweepPass victims -> mapM_ (deliverClaim runState) victims >> loop
+          SweepPass victims -> mapM_ (forkDeliver "fx-sweep-deliver" runState) victims >> loop
           SweepIdle -> atomically (waitForChange runState snap) >> loop
           SweepEmpty -> pure ()
   loop
@@ -585,13 +587,27 @@ claimForCancel runState tid = do
             pure CancelDeferred
 
 -- |
--- Withdraw a cancel claim when the deliverer could not be started, so the
--- target stays claimable instead of wedging as 'Claimed' forever. Never
--- reopens a delivered claim.
-unclaimForCancel :: TVar RunState -> ThreadId -> STM ()
-unclaimForCancel runState tid =
+-- Withdraw a claim when its deliverer could not be started, so the thread
+-- stays claimable instead of wedging as 'Claimed' forever. Never reopens a
+-- delivered claim.
+unclaimClaim :: TVar RunState -> ThreadId -> STM ()
+unclaimClaim runState tid =
   modifyTVar' runState \rs ->
     rs {live = Map.adjust (\p -> if claimState p == Claimed then p {claimState = Unclaimed} else p) tid (live rs)}
+
+-- |
+-- Start a private deliverer for a claimed thread, so one target that cannot
+-- accept a kill delays only its own reaping. If the fork itself fails, the
+-- claim is reopened for a later sweep or cancel.
+forkDeliver :: String -> TVar RunState -> ThreadId -> IO ()
+forkDeliver label runState tid =
+  void
+    ( forkIO do
+        helper <- myThreadId
+        labelThread helper label
+        deliverClaim runState tid
+    )
+    `onException` atomically (unclaimClaim runState tid)
 
 -- |
 -- Wait for the claimed kill and swallow it, so the following release runs

@@ -902,6 +902,57 @@ main = hspec do
     finished <- readIORef finishedRef
     finished `shouldBe` True
 
+  it "abandon reaps other victims while one is uncancellable" do
+    -- The sweep used to claim all victims and then deliver kills one by one.
+    -- A victim parked in uninterruptibleMask_ blocked every later victim's
+    -- kill, so their releases never ran. Each victim now gets a private
+    -- deliverer; the uncancellable one delays only its own reaping.
+    secondGate <- newEmptyMVar
+    secondEntered <- newEmptyMVar
+    firstReleasedRef <- newIORef False
+    secondReleasedRef <- newIORef False
+    resVar <- newEmptyMVar
+    let firstScope :: Scope Void ()
+        firstScope = do
+          _ <- acquire (pure () :: Fx () Void ())
+          _ <- registerRelease ((runTotalIO $ \_ -> writeIORef firstReleasedRef True) :: Fx () Void ())
+          pure ()
+        secondScope :: Scope Void ()
+        secondScope = do
+          _ <- acquire (pure () :: Fx () Void ())
+          _ <- registerRelease ((runTotalIO $ \_ -> writeIORef secondReleasedRef True) :: Fx () Void ())
+          pure ()
+        -- bindM2 runs its right arm on the worker, which is the oldest
+        -- victim. Put the uncancellable one there so the sweep reaches the
+        -- cancellable child second, and the worker's gate blocks the old
+        -- sequential delivery before the child is ever killed.
+        first :: Fx () Void ()
+        first = scoping firstScope (runTotalIO $ \_ -> threadDelay 10000000)
+        second :: Fx () Void ()
+        second =
+          scoping secondScope (runTotalIO $ \_ -> do
+            putMVar secondEntered ()
+            uninterruptibleMask_ (takeMVar secondGate))
+        body :: Fx () Void ()
+        body = void $ bindM2 (\_ _ -> pure ()) first second
+    runner <- forkIO ((try (runFx body) :: IO (Either SomeException ())) >>= putMVar resVar)
+    takeMVar secondEntered
+    -- Let the sweep claim both in one pass: the worker is older than the child.
+    threadDelay 100000
+    killThread runner
+    firstReleased <- pollUntil 2000000 (readIORef firstReleasedRef)
+    firstReleased `shouldBe` True
+    secondReleasedBefore <- readIORef secondReleasedRef
+    secondReleasedBefore `shouldBe` False
+    putMVar secondGate ()
+    secondReleased <- pollUntil 2000000 (readIORef secondReleasedRef)
+    secondReleased `shouldBe` True
+    res <- timeout 5000000 (takeMVar resVar)
+    case res of
+      Just (Left (_ :: SomeException)) -> pure ()
+      Just (Right ()) -> expectationFailure "run returned instead of throwing"
+      Nothing -> expectationFailure "run did not return"
+
   it "a release that fans out during teardown still completes" do
     -- A release that runs concurrent work while the run is being abandoned
     -- used to die: the fan-out fork hit the closing flag and the refusal
@@ -1295,7 +1346,7 @@ main = hspec do
     a4 <- atomically (Internal.claimForCancel runState gone)
     a4 `shouldBe` Internal.CancelGone
 
-  it "unit: unclaimForCancel reopens a claim the deliverer never took" do
+  it "unit: unclaimClaim reopens a claim the deliverer never took" do
     runState <- newTVarIO (Internal.RunState Map.empty 0 False False)
     helper <- forkIO (forever (threadDelay 1000000))
     atomically $ do
@@ -1303,12 +1354,12 @@ main = hspec do
       Internal.registerThread runState helper
     a <- atomically (Internal.claimForCancel runState helper)
     a `shouldBe` Internal.CancelNow
-    atomically (Internal.unclaimForCancel runState helper)
+    atomically (Internal.unclaimClaim runState helper)
     st <- atomically (Internal.claimStateOf runState helper)
     st `shouldBe` Just Internal.Unclaimed
     -- A delivered claim is never reopened.
     Internal.deliverClaim runState helper
-    atomically (Internal.unclaimForCancel runState helper)
+    atomically (Internal.unclaimClaim runState helper)
     st2 <- atomically (Internal.claimStateOf runState helper)
     st2 `shouldBe` Just Internal.Delivered
 

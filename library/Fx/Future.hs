@@ -243,13 +243,6 @@ cancel (Future (Just tid) _) =
     action <- atomically (claimForCancel runState tid)
     case action of
       CancelNow -> do
-        _ <-
-          forkIO
-            ( do
-                helper <- myThreadId
-                labelThread helper "fx-cancel-deliver"
-                deliverClaim runState tid
-            )
-            `onException` atomically (unclaimForCancel runState tid)
+        forkDeliver "fx-cancel-deliver" runState tid
         pure (Right ())
       _ -> pure (Right ())
