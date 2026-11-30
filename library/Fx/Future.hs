@@ -232,14 +232,24 @@ await (Future _ m) =
 -- |
 -- Cancel a future through the claim protocol: kill only a body-phase claim,
 -- defer an in-cleanup target to cleanup exit, and leave an already-claimed
--- target to the sweep that claimed it. Never double-kills. The kill is
--- delivered before returning, so a target in an uninterruptible mask can
--- delay this call.
+-- target to its claim's deliverer. The kill is handed to a private deliverer
+-- and the call returns after claiming, so the caller stays killable; a target
+-- in an uninterruptible mask delays the deliverer, not this call. The target
+-- still receives the kill and runs its release when it accepts it.
 cancel :: Future err res -> Fx env err' ()
 cancel (Future Nothing _) = return ()
 cancel (Future (Just tid) _) =
-  Fx $ ReaderT $ \(FxEnv _ _ _ runState _) -> ExceptT $ uninterruptibleMask_ $ do
+  Fx $ ReaderT $ \(FxEnv _ _ _ runState _) -> ExceptT $ mask_ $ do
     action <- atomically (claimForCancel runState tid)
     case action of
-      CancelNow -> deliverClaim runState tid >> pure (Right ())
+      CancelNow -> do
+        _ <-
+          forkIO
+            ( do
+                helper <- myThreadId
+                labelThread helper "fx-cancel-deliver"
+                deliverClaim runState tid
+            )
+            `onException` atomically (unclaimForCancel runState tid)
+        pure (Right ())
       _ -> pure (Right ())

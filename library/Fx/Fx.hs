@@ -27,6 +27,7 @@ module Fx.Fx
     waitForChange,
     deliverClaim,
     claimForCancel,
+    unclaimForCancel,
     absorbClaim,
     recheckAbsorb,
 
@@ -582,6 +583,15 @@ claimForCancel runState tid = do
         | otherwise -> do
             writeTVar runState rs {live = Map.insert tid (ThreadPhase depth Unclaimed True) (live rs)}
             pure CancelDeferred
+
+-- |
+-- Withdraw a cancel claim when the deliverer could not be started, so the
+-- target stays claimable instead of wedging as 'Claimed' forever. Never
+-- reopens a delivered claim.
+unclaimForCancel :: TVar RunState -> ThreadId -> STM ()
+unclaimForCancel runState tid =
+  modifyTVar' runState \rs ->
+    rs {live = Map.adjust (\p -> if claimState p == Claimed then p {claimState = Unclaimed} else p) tid (live rs)}
 
 -- |
 -- Wait for the claimed kill and swallow it, so the following release runs

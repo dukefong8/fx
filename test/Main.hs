@@ -5,9 +5,10 @@ import Control.Monad.Parallel (bindM2)
 import qualified Data.Map.Strict as Map
 import Fx
 import qualified Fx.Fx as Internal
-import Fx.Future (Future, async, await)
+import Fx.Future (Future, async, await, cancel)
 import Fx.Prelude (runExceptT, runReaderT)
 import Fx.Scope (decideClaimedExit, stashDrained)
+import qualified Fx.Scope as InternalScope
 import Test.Hspec
 import Prelude hiding (choose, IOError)
 
@@ -725,6 +726,61 @@ main = hspec do
     finished <- pollUntil 2000000 (readIORef finishedRef)
     finished `shouldBe` True
 
+  it "a kill to a canceler is delivered while its target is uncancellable" do
+    -- cancel held uninterruptibleMask_ across the claim and the kill, so a
+    -- kill to the canceler was deferred until the target accepted the kill.
+    -- The target here is parked in uninterruptibleMask_ (takeMVar gate); the
+    -- test's kill to the worker must still be delivered. The cancel returns
+    -- (a private deliverer owns the kill), and opening the gate still runs the
+    -- child's release, so cleanup is not traded away for promptness.
+    gateVar <- newEmptyMVar
+    enteredVar <- newEmptyMVar
+    cancelSoonVar <- newEmptyMVar
+    startCancelVar <- newEmptyMVar
+    workerTidVar <- newEmptyMVar
+    cancelReturnedRef <- newIORef False
+    releasedRef <- newIORef False
+    resVar <- newEmptyMVar
+    let childScope :: InternalScope.Scope Void ()
+        childScope = do
+          _ <- InternalScope.acquire (pure () :: Internal.Fx () Void ())
+          _ <- InternalScope.registerRelease ((Internal.runTotalIO $ \_ -> writeIORef releasedRef True) :: Internal.Fx () Void ())
+          pure ()
+        child :: Internal.Fx () Void ()
+        child =
+          InternalScope.scoping childScope (Internal.runTotalIO $ \_ -> do
+            putMVar enteredVar ()
+            uninterruptibleMask_ (takeMVar gateVar))
+        body :: Internal.Fx () Void ()
+        body = do
+          Internal.runTotalIO $ \_ -> myThreadId >>= putMVar workerTidVar
+          fut <- async child
+          Internal.runTotalIO $ \_ -> putMVar cancelSoonVar ()
+          Internal.runTotalIO $ \_ -> takeMVar startCancelVar
+          cancel fut
+          Internal.runTotalIO $ \_ -> writeIORef cancelReturnedRef True
+    _ <- forkIO ((try (Internal.runFxInIO body) :: IO (Either SomeException ())) >>= putMVar resVar)
+    workerTid <- takeMVar workerTidVar
+    takeMVar enteredVar
+    takeMVar cancelSoonVar
+    putMVar startCancelVar ()
+    -- The worker's cancel is the next action; let it reach the delivery.
+    threadDelay 100000
+    killed <- timeout 2000000 (killThread workerTid)
+    killed `shouldBe` Just ()
+    returned <- readIORef cancelReturnedRef
+    returned `shouldBe` True
+    -- The target is still parked; the deliverer owns the kill. Opening the
+    -- gate delivers it and runs the child's release.
+    putMVar gateVar ()
+    released <- pollUntil 2000000 (readIORef releasedRef)
+    released `shouldBe` True
+    r <- timeout 5000000 (takeMVar resVar)
+    case r of
+      Just (Left (_ :: SomeException)) -> pure ()
+      Just (Right ()) -> pure ()
+      Nothing -> expectationFailure "run did not return"
+
   it "foreign ThreadKilled to a child surfaces as async" do
     -- A ThreadKilled that no sweep or cancel claimed is not teardown: the
     -- run fails with the async reason instead of the crashed-future bug.
@@ -1238,6 +1294,23 @@ main = hspec do
     threadDelay 100000
     a4 <- atomically (Internal.claimForCancel runState gone)
     a4 `shouldBe` Internal.CancelGone
+
+  it "unit: unclaimForCancel reopens a claim the deliverer never took" do
+    runState <- newTVarIO (Internal.RunState Map.empty 0 False False)
+    helper <- forkIO (forever (threadDelay 1000000))
+    atomically $ do
+      void (Internal.registerIntent runState)
+      Internal.registerThread runState helper
+    a <- atomically (Internal.claimForCancel runState helper)
+    a `shouldBe` Internal.CancelNow
+    atomically (Internal.unclaimForCancel runState helper)
+    st <- atomically (Internal.claimStateOf runState helper)
+    st `shouldBe` Just Internal.Unclaimed
+    -- A delivered claim is never reopened.
+    Internal.deliverClaim runState helper
+    atomically (Internal.unclaimForCancel runState helper)
+    st2 <- atomically (Internal.claimStateOf runState helper)
+    st2 `shouldBe` Just Internal.Delivered
 
   it "unit: cleanup enter and exit track depth and deferral" do
     self <- myThreadId
