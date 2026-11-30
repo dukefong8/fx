@@ -36,7 +36,8 @@ instance Monad (Scope err) where
     Scope $ Fx $ ReaderT $ \(FxEnv runIO unmask crash live ()) -> ExceptT $
       -- Mask before running m1, so a kill that arrives as m1 returns cannot
       -- land between the acquired release and the rollback handler. The
-      -- user acquire leaves still unmask through their runIO policy.
+      -- acquire leaves run at MaskedInterruptible through their runIO
+      -- policy; a blocking acquire is still interruptible.
       mask $ \restore -> do
         r1 <- restore (runExceptT (runReaderT m1 (FxEnv runIO unmask crash live ())))
         case r1 of
@@ -134,23 +135,24 @@ scoping :: Scope err env -> Fx env err res -> Fx env' err res
 scoping (Scope (Fx acquire)) (Fx fx) =
   Fx $
     ReaderT $
-      \(FxEnv _ unmask crash live _) -> ExceptT $ uninterruptibleMask_ $ do
-        -- The acquire leaf is a user action: it runs unmasked so a
-        -- cancellation reaches a blocking acquisition promptly. The body
-        -- runs unmasked for the same reason. The release leaf is runtime
-        -- cleanup: it is pinned to 'uninterruptibleMask_' so a kill cannot
-        -- skip it. The surrounding 'uninterruptibleMask_' keeps the
-        -- composition async-safe between phases.
-        let acquireFxEnv = FxEnv unmask unmask crash live ()
-            releaseFxEnv = FxEnv uninterruptibleMask_ uninterruptibleMask_ crash live ()
-        acquisition <- runExceptT (runReaderT acquire acquireFxEnv)
-        case acquisition of
-          Left err -> return (Left err)
-          Right (env, (Fx release)) -> do
-            let runRelease = withCleanupPhase unmask live (runExceptT (runReaderT release releaseFxEnv))
-            resOrErr <- runExceptT (runReaderT fx (FxEnv unmask unmask crash live env)) `onException` runRelease
-            releasing <- runRelease
-            return (resOrErr <* releasing)
+      \(FxEnv _ _ crash live _) -> ExceptT $
+        mask $ \restore -> do
+          -- Acquisition runs at MaskedInterruptible. Async exceptions are
+          -- deferred between non-blocking steps, but a blocking acquire is
+          -- still cancellable. The body runs under 'restore' and the release
+          -- is pinned to 'uninterruptibleMask_'. The right branch is wrapped
+          -- in 'uninterruptibleMask_' so a kill cannot skip cleanup between
+          -- acquisition, body and release.
+          let acquireFxEnv = FxEnv mask_ mask_ crash live ()
+              releaseFxEnv = FxEnv uninterruptibleMask_ uninterruptibleMask_ crash live ()
+          acquisition <- runExceptT (runReaderT acquire acquireFxEnv)
+          case acquisition of
+            Left err -> return (Left err)
+            Right (env, (Fx release)) -> uninterruptibleMask_ $ do
+              let runRelease = withCleanupPhase restore live (runExceptT (runReaderT release releaseFxEnv))
+              resOrErr <- runExceptT (runReaderT fx (FxEnv restore restore crash live env)) `onException` runRelease
+              releasing <- runRelease
+              return (resOrErr <* releasing)
 
 -- |
 -- Run an action while the current thread is in its cleanup phase.

@@ -715,6 +715,42 @@ main = hspec do
     bodyRan <- readIORef bodyRanRef
     bodyRan `shouldBe` False
 
+  it "A non-blocking acquire is masked and releases on a kill" do
+    allocatedRef <- newIORef False
+    releasedRef <- newIORef False
+    startedVar <- newEmptyMVar
+    resVar <- newEmptyMVar
+    let spin :: Int -> IO ()
+        spin 0 = pure ()
+        spin k = do
+          _ <- evaluate (show (k :: Int))
+          spin (k - 1)
+        scope :: Scope Void ()
+        scope = do
+          _ <- acquire
+            ( (runTotalIO $ \_ -> do
+                 writeIORef allocatedRef True
+                 putMVar startedVar ()
+                 spin 300000
+                 pure ()
+              ) :: Fx () Void ()
+            )
+          _ <- registerRelease ((runTotalIO $ \_ -> writeIORef releasedRef True) :: Fx () Void ())
+          pure ()
+        body :: Fx () Void ()
+        body = scoping scope (runTotalIO $ \_ -> threadDelay 3000000)
+    runner <- forkIO (try @SomeException (runFx body) >>= putMVar resVar)
+    takeMVar startedVar
+    killThread runner
+    res <- timeout 2000000 (takeMVar resVar)
+    case res of
+      Nothing -> expectationFailure "run did not end"
+      Just _ -> pure ()
+    allocated <- readIORef allocatedRef
+    allocated `shouldBe` True
+    released <- pollUntil 2000000 (readIORef releasedRef)
+    released `shouldBe` True
+
   it "Chained acquires release every earlier resource in LIFO order" do
     orderRef <- newIORef ([] :: [String])
     thirdEnteredVar <- newEmptyMVar

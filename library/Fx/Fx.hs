@@ -194,10 +194,10 @@ mapTransformers fn (Fx m) = Fx (fn m)
 -- * Async exception policy
 --
 -- Cancellation is never lost and is never reported as a typed error. The
--- body and acquire effects are interruptible: a kill reaches user IO and
--- unwinds to the nearest scope, which runs its registered release.
--- Releases are runtime cleanup and run under 'uninterruptibleMask_', so a
--- pending kill cannot land inside a release. The run keeps a registry of
+-- acquire runs at MaskedInterruptible and the body is unmasked. A kill
+-- reaches user IO and unwinds to the nearest scope, which runs its
+-- registered release. Releases are runtime cleanup and run under
+-- 'uninterruptibleMask_', so a pending kill cannot land inside a release. The run keeps a registry of
 -- live threads. Abandonment marks every live thread as runtime-owned, sends
 -- each marked kill from a private deliverer, and joins on registry
 -- quiescence. Marking before delivery is what lets a thread tell a runtime

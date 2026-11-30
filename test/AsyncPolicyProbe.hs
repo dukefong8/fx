@@ -169,8 +169,9 @@ main = do
 
     ["acquire-window"] -> do
       -- Acquire allocates, signals, then burns a long pure (allocating)
-      -- window before returning the resource. Intent: the run is killable
-      -- promptly AND the allocated resource is released.
+      -- window before returning the resource. Under MaskedInterruptible the
+      -- kill is deferred through the window, the acquire returns, and the
+      -- release runs.
       allocatedRef <- newIORef False
       releasedRef <- newIORef False
       started <- newEmptyMVar
