@@ -185,25 +185,29 @@ mapTransformers fn (Fx m) = Fx (fn m)
 
 -- * Async exception policy
 --
--- Every phase of a run answers asynchronous exceptions the same way.
--- Cancellation is never lost and never reported as a typed error. In the
--- body, a kill reaches user IO, and the worker either owns the sweep or
--- leaves it to the waiter, then posts the kill as a fatal
--- 'AsyncFxExceptionReason' so the waiter wakes. The sweep claims each
--- thread while it is still in its body, kills oldest first, and repeats
--- while it claimed something, so no thread outlives its run. A thread
--- that enters cleanup first is never killed. Instead it absorbs the
--- claimed kill, drains the exceptions queued behind it, and runs its
--- release to completion. The first deferred exception, or 'ThreadKilled'
--- when there was none, is rethrown after the release, so cancellation
--- still ends the thread. Nesting depth keeps an inner cleanup from
--- re-arming the thread while an outer release is still running. The
--- waiter abandons the run on any outside kill and rethrows asynchronous
--- kills unchanged. Lifting operations ('runTotalIO', 'runExceptionalIO',
--- 'liftErr') and 'await' rethrow asynchronous exceptions rather than
--- mapping them into typed errors. Each kill blocks until delivered, so a
--- thread parked in an uninterruptible mask or a @safe@ foreign call
--- delays abandonment until it can be interrupted.
+-- Cancellation is never lost and is never reported as a typed error. The
+-- body and acquire effects are interruptible: a kill reaches user IO and
+-- unwinds to the nearest scope, which runs its registered release.
+-- Releases are runtime cleanup and run under 'uninterruptibleMask_', so a
+-- pending kill cannot land inside a release. The run keeps a registry of
+-- live threads. Abandonment marks every live thread as runtime-owned, sends
+-- each marked kill from a private deliverer, and joins on registry
+-- quiescence. Marking before delivery is what lets a thread tell a runtime
+-- kill from a foreign one: a foreign 'ThreadKilled' or any other async is
+-- posted as a fatal failure, never swallowed as cancellation. Cleanup depth
+-- is kept only to decide that a fork from a release during teardown runs
+-- inline. The waiter abandons the run on an outside kill and rethrows
+-- asynchronous kills unchanged. Lifting operations ('runTotalIO',
+-- 'runExceptionalIO', 'liftErr') and 'await' rethrow asynchronous
+-- exceptions rather than mapping them into typed errors.
+--
+-- A registered release always runs. An acquire that allocates before it
+-- returns its release must register its own rollback before its first
+-- interruptible point, or the resource can leak if that acquire is killed.
+-- The runtime has no release action to run until the acquire returns.
+--
+-- A @safe@ foreign call is not interruptible while it runs, so a thread
+-- blocked in one delays its own deliverer and the join.
 --
 -- * IO Execution
 
@@ -443,11 +447,16 @@ claimForSweep runState self = do
   rs <- readTVar runState
   when (starting rs /= 0) retry
   let others = Map.delete self (live rs)
+      victims = [tid | (tid, phase) <- Map.toAscList others, not (owned phase)]
   if Map.null others
     then pure Nothing
     else do
-      writeTVar runState rs {live = Map.map (\p -> p {owned = True}) (live rs), closing = True}
-      pure (Just (Map.keys others))
+      -- Mark only the unowned victims. Marking an already-owned victim
+      -- again would fork a second deliverer for it on every registry change,
+      -- and a target stuck in an uninterruptible section would accumulate
+      -- deliverers without bound.
+      writeTVar runState rs {live = foldl' (\m tid -> Map.adjust (\p -> p {owned = True}) tid m) (live rs) victims, closing = True}
+      pure (Just victims)
 
 -- |
 -- Snapshot the registry for change-waiting: live phases and in-flight fork
@@ -478,13 +487,22 @@ deliverClaim tid =
 -- Start a private deliverer for a target, so one target that cannot accept
 -- a kill delays only its own reaping.
 forkDeliver :: String -> TVar RunState -> ThreadId -> IO ()
-forkDeliver label _runState tid =
+forkDeliver label runState tid =
   void
     ( forkIO do
         helper <- myThreadId
         labelThread helper label
         deliverClaim tid
     )
+    `onException` atomically (clearOwned runState tid)
+
+-- |
+-- Withdraw an ownership mark when its deliverer could not be started, so a
+-- later sweep pass or cancel can retry the target.
+clearOwned :: TVar RunState -> ThreadId -> STM ()
+clearOwned runState tid =
+  modifyTVar' runState \rs ->
+    rs {live = Map.adjust (\p -> p {owned = False}) tid (live rs)}
 
 -- |
 -- Mark a thread as the target of an intentional runtime kill before the

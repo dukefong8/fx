@@ -6,9 +6,11 @@ module Main where
 
 import Prelude
 import Control.Concurrent
+import Control.Concurrent.STM
 import Control.Exception
-import Control.Monad (void, when)
+import Control.Monad (replicateM, void, when)
 import Data.IORef
+import Data.List (sort)
 import Data.Maybe (isJust, isNothing)
 import Data.Void (Void)
 import Fx ()
@@ -277,4 +279,82 @@ main = do
         Just (Right ()) -> putStrLn "chain-acquire run-returned: True; Right () (async swallowed)"
       putMVar gate ()
 
-    _ -> putStrLn "usage: probe abandon-leaf | foreign-leaf | kill-vs-cancel | fanout | acquire-window | cancel-block | chain-acquire"
+    ["perf-abandon", nText] -> do
+      let n = read nText :: Int
+      started <- newTVarIO (0 :: Int)
+      released <- newTVarIO (0 :: Int)
+      gate <- newEmptyMVar
+      runDone <- newEmptyMVar
+      let scope :: Scope Void ()
+          scope = do
+            _ <- acquire (pure () :: Fx () Void ())
+            _ <- registerRelease
+              ( (runTotalIO $ \_ -> atomically (modifyTVar' released (+ 1))) :: Fx () Void ()
+              )
+            pure ()
+          child :: Fx () Void ()
+          child = scoping scope $ runTotalIO $ \_ -> do
+            atomically (modifyTVar' started (+ 1))
+            takeMVar gate
+          body :: Fx () Void ()
+          body = do
+            _ <- mapM (const (async child)) [1 .. n]
+            runTotalIO $ \_ -> atomically $ do
+              count <- readTVar started
+              check (count == n)
+            runTotalIO $ \_ -> threadDelay 10000000
+      runner <- forkIO ((try (runFxInIO body) :: IO (Either SomeException ())) >>= putMVar runDone)
+      atomically $ do
+        count <- readTVar started
+        check (count == n)
+      t0 <- getMonotonicTimeNSec
+      killThread runner
+      done <- timeout 30000000 (takeMVar runDone)
+      t1 <- getMonotonicTimeNSec
+      releases <- readTVarIO released
+      putStrLn $
+        "perf-abandon n=" <> show n
+          <> " run-returned=" <> show (isJust done)
+          <> " releases=" <> show releases
+          <> " elapsedMs=" <> show (fromIntegral (t1 - t0) / 1e6 :: Double)
+      putMVar gate ()
+
+    ["perf-acquire", nText] -> do
+      let n = read nText :: Int
+          one = do
+            entered <- newEmptyMVar
+            gate <- newEmptyMVar
+            runDone <- newEmptyMVar
+            let first :: Scope Void ()
+                first = do
+                  _ <- acquire (pure () :: Fx () Void ())
+                  pure ()
+                second :: Scope Void ()
+                second = do
+                  _ <- acquire
+                    ( (runTotalIO $ \_ -> do
+                         putMVar entered ()
+                         takeMVar gate
+                         pure ()
+                      ) :: Fx () Void ()
+                    )
+                  pure ()
+                body :: Fx () Void ()
+                body = scoping (first >> second) (pure ())
+            runner <- forkIO ((try (runFxInIO body) :: IO (Either SomeException ())) >>= putMVar runDone)
+            takeMVar entered
+            t0 <- getMonotonicTimeNSec
+            killThread runner
+            _ <- timeout 2000000 (takeMVar runDone)
+            t1 <- getMonotonicTimeNSec
+            pure (fromIntegral (t1 - t0) / 1e6 :: Double)
+      times <- replicateM n one
+      let sorted = sort times
+          median = sorted !! (length sorted `div` 2)
+          worst = last sorted
+      putStrLn $
+        "perf-acquire n=" <> show n
+          <> " medianMs=" <> show median
+          <> " maxMs=" <> show worst
+
+    _ -> putStrLn "usage: probe abandon-leaf | foreign-leaf | kill-vs-cancel | fanout | acquire-window | cancel-block | chain-acquire | perf-abandon N | perf-acquire N"
