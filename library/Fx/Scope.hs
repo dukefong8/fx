@@ -128,12 +128,13 @@ scoping (Scope (Fx acquire)) (Fx fx) =
   Fx $
     ReaderT $
       \(FxEnv _ unmask crash live _) -> ExceptT $ uninterruptibleMask_ $ do
-        -- The acquire leaf stays under the enclosing uninterruptible mask in
-        -- this change. The body runs unmasked. The release leaf is runtime
+        -- The acquire leaf is a user action: it runs unmasked so a
+        -- cancellation reaches a blocking acquisition promptly. The body
+        -- runs unmasked for the same reason. The release leaf is runtime
         -- cleanup: it is pinned to 'uninterruptibleMask_' so a kill cannot
         -- skip it. The surrounding 'uninterruptibleMask_' keeps the
         -- composition async-safe between phases.
-        let acquireFxEnv = FxEnv uninterruptibleMask_ uninterruptibleMask_ crash live ()
+        let acquireFxEnv = FxEnv unmask unmask crash live ()
             releaseFxEnv = FxEnv uninterruptibleMask_ uninterruptibleMask_ crash live ()
         acquisition <- runExceptT (runReaderT acquire acquireFxEnv)
         case acquisition of
