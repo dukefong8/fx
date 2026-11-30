@@ -72,13 +72,15 @@ async (Fx m) =
         handler = \case
           ThreadKilled -> do
             self <- myThreadId
-            phase <- atomically (unregisterWithPhase runState self)
+            ownership <- atomically (unregisterOwnership runState self)
             -- The inner path already classified the kills it observed, so an
             -- entry still present here means the kill landed outside that
-            -- scope. A claimed kill is the sweep's or a deferred cancel's:
-            -- silent. An unclaimed kill is foreign: post it as an async fatal.
-            case phase of
-              Just Unclaimed -> postAsync self (toException ThreadKilled)
+            -- scope. A runtime-owned kill is the sweep's or a cancel's:
+            -- silent. A foreign kill is posted as an async fatal. A missing
+            -- entry is a kill racing the success-path unregister; the child
+            -- was already completing, so there is nothing left to report.
+            case ownership of
+              Just False -> postAsync self (toException ThreadKilled)
               _ -> pure ()
             atomically (void (tryPutTMVar futureVar (Left Nothing)))
           exc -> throwIO exc
@@ -174,9 +176,8 @@ async (Fx m) =
                       childCrash callStack [] (BugFxExceptionReason (Strings.unexpectedException exc))
                   handlePhase phase exc
                     | Just ThreadKilled <- fromException exc = case phase of
-                        Just Claimed -> pure ()
-                        Just Delivered -> pure ()
-                        _ -> postAsync exc
+                        Just False -> postAsync exc
+                        _ -> pure ()
                     | Just (asyncExc :: SomeAsyncException) <- fromException exc =
                         childCrash callStack [] (AsyncFxExceptionReason asyncExc)
                     | Just errorCall <- fromException exc =
@@ -196,7 +197,7 @@ async (Fx m) =
                         atomically (putTMVar futureVar (first Just res))
                   )
                   ( \exc -> return $ do
-                      phase <- atomically (unregisterWithPhase runState tid)
+                      phase <- atomically (unregisterOwnership runState tid)
                       handlePhase phase exc
                       atomically (putTMVar futureVar (Left Nothing))
                   )
@@ -233,21 +234,16 @@ await (Future _ m) =
           )
 
 -- |
--- Cancel a future through the claim protocol: kill only a body-phase claim,
--- defer an in-cleanup target to cleanup exit, and leave an already-claimed
--- target to its claim's deliverer. The kill is handed to a private deliverer
--- and the call returns after claiming, so the caller stays killable; a target
--- in an uninterruptible mask delays the deliverer, not this call. The target
--- still receives the kill and runs its release when it accepts it. A mask
--- plus rollback would leave the target waiting for 'Delivered' after it has
--- already absorbed the kill; the deliverer's mark is what closes that.
+-- Cancel a future. The kill is marked runtime-owned and handed to a private
+-- deliverer, so the call returns without waiting for a target parked in an
+-- uninterruptible acquire or an interruptible body. A target in release is
+-- killed only after the release completes, because cleanup is
+-- uninterruptible. The ownership mark is what keeps the resulting
+-- 'ThreadKilled' from being classified as a foreign failure.
 cancel :: Future err res -> Fx env err' ()
 cancel (Future Nothing _) = return ()
 cancel (Future (Just tid) _) =
   Fx $ ReaderT $ \(FxEnv _ _ _ runState _) -> ExceptT $ mask_ $ do
-    action <- atomically (claimForCancel runState tid)
-    case action of
-      CancelNow -> do
-        forkDeliver "fx-cancel-deliver" runState tid
-        pure (Right ())
-      _ -> pure (Right ())
+    atomically (markOurs runState tid)
+    forkDeliver "fx-cancel-deliver" runState tid
+    pure (Right ())
