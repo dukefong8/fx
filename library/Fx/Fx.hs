@@ -103,13 +103,13 @@ data FxEnv env
   = FxEnv
       -- | Masking policy for user IO in the current context.
       (forall a. IO a -> IO a)
-      -- | Restore the ambient masking state, used to absorb a claimed kill.
+      -- | Masking policy used while `Fx.Future.await` waits for a future.
       (forall a. IO a -> IO a)
       -- | Crash.
       (CallStack -> [ThreadId] -> FxExceptionReason -> IO ())
-      -- | Threads forked by the current run with their lifecycle phase.
-      -- 'abandonRun' claims a thread when its cleanup depth is zero before
-      -- sending a kill, and records delivery afterward.
+      -- | Threads forked by the current run and their lifecycle state.
+      -- 'abandonRun' marks unowned threads, sends each a kill, and joins the
+      -- registry. The parent index lives in 'ThreadPhase'.
       (TVar RunState)
       -- | User environment.
       env
