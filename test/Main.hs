@@ -1,6 +1,7 @@
 module Main where
 
 import Control.Monad (forever)
+import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Parallel (bindM2)
 import qualified Data.Map.Strict as Map
 import Fx
@@ -310,6 +311,83 @@ main = hspec do
     secondSample <- readIORef ticksRef
     secondSample `shouldBe` firstSample
 
+  it "An unawaited child release may finish after the run returns" do
+    releaseStartedVar <- newEmptyMVar
+    gateVar <- newEmptyMVar
+    finishedRef <- newIORef False
+    resVar <- newEmptyMVar
+    let scope :: InternalScope.Scope Void ()
+        scope = do
+          _ <- InternalScope.acquire (pure () :: Internal.Fx () Void ())
+          _ <- InternalScope.registerRelease
+            ( (Internal.runTotalIO $ \_ -> do
+                 putMVar releaseStartedVar ()
+                 takeMVar gateVar
+                 writeIORef finishedRef True
+              ) :: Internal.Fx () Void ()
+            )
+          pure ()
+        child :: Internal.Fx () Void ()
+        child = InternalScope.scoping scope (pure ())
+        body :: Internal.Fx () Void ()
+        body = do
+          _ <- async child
+          Internal.runTotalIO $ \_ -> takeMVar releaseStartedVar
+    _ <- forkIO (try @SomeException (Internal.runFxInIO body) >>= putMVar resVar)
+    res <- timeout 2000000 (takeMVar resVar)
+    case res of
+      Just (Right ()) -> pure ()
+      Just (Left exc) -> expectationFailure ("run failed: " ++ show exc)
+      Nothing -> expectationFailure "run did not end"
+    putMVar gateVar ()
+    finished <- pollUntil 2000000 (readIORef finishedRef)
+    finished `shouldBe` True
+
+  it "A parent future cancels its child future when it finishes" do
+    ticksRef <- newIORef (0 :: Int)
+    releasedRef <- newIORef False
+    grandchildStartedVar <- newEmptyMVar
+    parentDoneVar <- newEmptyMVar
+    sampleGateVar <- newEmptyMVar
+    resVar <- newEmptyMVar
+    let grandchildScope :: InternalScope.Scope Void ()
+        grandchildScope = do
+          _ <- InternalScope.acquire (pure () :: Internal.Fx () Void ())
+          _ <- InternalScope.registerRelease
+            ( (Internal.runTotalIO $ \_ -> writeIORef releasedRef True) :: Internal.Fx () Void ()
+            )
+          pure ()
+        grandchild :: Internal.Fx () Void ()
+        grandchild =
+          InternalScope.scoping grandchildScope $
+            Internal.runTotalIO $ \_ ->
+              putMVar grandchildStartedVar () >>
+                forever (threadDelay 10000 >> modifyIORef' ticksRef (+ 1))
+        parent :: Internal.Fx () Void ()
+        parent = do
+          _ <- async grandchild
+          Internal.runTotalIO $ \_ -> takeMVar grandchildStartedVar
+        body :: Internal.Fx () Void ()
+        body = do
+          fut <- async parent
+          await fut
+          Internal.runTotalIO $ \_ -> putMVar parentDoneVar ()
+          Internal.runTotalIO $ \_ -> takeMVar sampleGateVar
+    _ <- forkIO (try @SomeException (Internal.runFxInIO body) >>= putMVar resVar)
+    takeMVar parentDoneVar
+    released <- pollUntil 2000000 (readIORef releasedRef)
+    released `shouldBe` True
+    firstSample <- readIORef ticksRef
+    threadDelay 200000
+    secondSample <- readIORef ticksRef
+    secondSample `shouldBe` firstSample
+    putMVar sampleGateVar ()
+    res <- timeout 2000000 (takeMVar resVar)
+    case res of
+      Just (Right ()) -> pure ()
+      Just (Left exc) -> expectationFailure ("run failed: " ++ show exc)
+      Nothing -> expectationFailure "run did not end"
+
   it "Abandoned run lets an in-flight release finish" do
     startedRef <- newIORef False
     finishedRef <- newIORef False
@@ -598,6 +676,56 @@ main = hspec do
     bodyRan <- readIORef bodyRanRef
     bodyRan `shouldBe` False
 
+  it "Chained acquires release every earlier resource in LIFO order" do
+    orderRef <- newIORef ([] :: [String])
+    thirdEnteredVar <- newEmptyMVar
+    gateVar <- newEmptyMVar
+    bodyRanRef <- newIORef False
+    resVar <- newEmptyMVar
+    let firstScope :: Scope Void ()
+        firstScope = do
+          _ <- acquire (pure () :: Fx () Void ())
+          _ <- registerRelease
+            ( (runTotalIO $ \_ -> modifyIORef' orderRef (++ ["1"])) :: Fx () Void ()
+            )
+          pure ()
+        secondScope :: Scope Void ()
+        secondScope = do
+          _ <- acquire (pure () :: Fx () Void ())
+          _ <- registerRelease
+            ( (runTotalIO $ \_ -> modifyIORef' orderRef (++ ["2"])) :: Fx () Void ()
+            )
+          pure ()
+        thirdScope :: Scope Void ()
+        thirdScope = do
+          _ <- acquire
+            ( (runTotalIO $ \_ -> do
+                 putMVar thirdEnteredVar ()
+                 takeMVar gateVar
+                 pure ()
+              ) :: Fx () Void ()
+            )
+          pure ()
+        body :: Fx () Void ()
+        body =
+          scoping (firstScope >> secondScope >> thirdScope) $
+            runTotalIO $ \_ -> writeIORef bodyRanRef True
+    runner <- forkIO (try @ReviewAsyncException (runFx body) >>= putMVar resVar)
+    takeMVar thirdEnteredVar
+    throwTo runner (ReviewAsyncException "scope-order")
+    orderReady <- pollUntil 2000000 ((== 2) . length <$> readIORef orderRef)
+    orderReady `shouldBe` True
+    order <- readIORef orderRef
+    order `shouldBe` ["2", "1"]
+    bodyRan <- readIORef bodyRanRef
+    bodyRan `shouldBe` False
+    res <- timeout 2000000 (takeMVar resVar)
+    case res of
+      Just (Left (ReviewAsyncException "scope-order")) -> pure ()
+      Just (Right ()) -> expectationFailure "async was swallowed"
+      Just (Left exc) -> expectationFailure ("Unexpected exception: " ++ show exc)
+      Nothing -> expectationFailure "run did not end"
+
   it "Async during chained releases is rethrown and runs every release" do
     workerTidVar <- newEmptyMVar
     releaseStartedVar <- newEmptyMVar
@@ -754,6 +882,65 @@ main = hspec do
     releasedB <- pollUntil 2000000 (readIORef releasedBRef)
     releasedB `shouldBe` True
 
+  it "Conc applicative cancels the first branch when the second fails" do
+    ticksRef <- newIORef (0 :: Int)
+    releasedRef <- newIORef False
+    handlerStartedVar <- newEmptyMVar
+    handlerGateVar <- newEmptyMVar
+    resVar <- newEmptyMVar
+    let scope :: Scope String ()
+        scope = do
+          _ <- acquire (pure () :: Fx () String ())
+          _ <- registerRelease
+            ( (runTotalIO $ \_ -> writeIORef releasedRef True) :: Fx () String ()
+            )
+          pure ()
+        first :: Fx () String ()
+        first =
+          scoping scope $
+            runTotalIO $ \_ -> forever (threadDelay 10000 >> modifyIORef' ticksRef (+ 1))
+        second :: Fx () String ()
+        second = runTotalIO (\_ -> threadDelay 100000) >> throwErr "boom"
+        body :: Fx () Void ()
+        body =
+          handleErr
+            ( \_ -> do
+                runTotalIO $ \_ -> putMVar handlerStartedVar ()
+                runTotalIO $ \_ -> takeMVar handlerGateVar
+            )
+            $ void $
+              concurrently $ \lift ->
+                (,) <$> lift first <*> lift second
+    _ <- forkIO (try @SomeException (runFx body) >>= putMVar resVar)
+    takeMVar handlerStartedVar
+    released <- pollUntil 2000000 (readIORef releasedRef)
+    released `shouldBe` True
+    firstSample <- readIORef ticksRef
+    threadDelay 200000
+    secondSample <- readIORef ticksRef
+    secondSample `shouldBe` firstSample
+    putMVar handlerGateVar ()
+    res <- timeout 2000000 (takeMVar resVar)
+    case res of
+      Just (Right ()) -> pure ()
+      Just (Left exc) -> expectationFailure ("run failed: " ++ show exc)
+      Nothing -> expectationFailure "run did not end"
+
+  it "Conc empty is the Alternative identity" do
+    r1 <- runFx $ concurrently $ \lift -> lift (pure 1 :: Fx () Void Int) <|> empty
+    r1 `shouldBe` (1 :: Int)
+    r2 <- runFx $ concurrently $ \lift -> empty <|> lift (pure 2 :: Fx () Void Int)
+    r2 `shouldBe` (2 :: Int)
+
+  it "Conc race returns the first typed error when both fail" do
+    res <-
+      runFx $
+        exposeErr $
+          concurrently $ \lift ->
+            lift (throwErr "a" :: Fx () String ())
+              <|> lift (runTotalIO (\_ -> threadDelay 50000) >> throwErr "b")
+    res `shouldBe` Left "a"
+
   it "Custom async in a future child surfaces with the async reason" do
     -- A non-ThreadKilled asynchronous exception must still fill the future,
     -- or an awaiter would see an STM-blocked bug instead of the child failure.
@@ -790,6 +977,24 @@ main = hspec do
       Left exc -> expectationFailure ("Wrong reason: " ++ show exc)
       Right () -> expectationFailure "Async was swallowed"
 
+  it "await on a pure future returns its value" do
+    r <- Internal.runFxInIO (await (pure 42 :: Future Void Int))
+    r `shouldBe` (42 :: Int)
+
+  it "await on an empty future blocks" do
+    res <- timeout 100000 (Internal.runFxInIO (await (empty :: Future Void ())))
+    res `shouldBe` Nothing
+
+  it "Cancelling a completed or pure future is a no-op" do
+    let body :: Internal.Fx () Void ()
+        body = do
+          fut <- async (pure () :: Internal.Fx () Void ())
+          Internal.runTotalIO $ \_ -> threadDelay 100000
+          cancel fut
+          cancel fut
+          cancel (pure () :: Future Void ())
+    Internal.runFxInIO body
+
   it "README Quick Start example runs" do
     user <- runFx $
       handleErr (\_ -> pure (User "fallback")) $
@@ -823,6 +1028,38 @@ main = hspec do
       Right (Right _) -> expectationFailure "Throw was swallowed as a value"
       Left exc -> expectationFailure ("Unexpected failure: " ++ show exc)
 
+
+  it "runPartialIO maps Left and Right" do
+    leftRes <- runFx (exposeErr (runPartialIO (\_ -> pure (Left "boom")) :: Fx () String ()))
+    leftRes `shouldBe` Left "boom"
+    rightRes <- runFx (runPartialIO (\_ -> pure (Right 42)) :: Fx () Void Int)
+    rightRes `shouldBe` (42 :: Int)
+
+  it "liftIO maps a sync exception into the typed error" do
+    caught <-
+      runFx $
+        handleErr (\(_ :: SomeException) -> pure "caught") $
+          (liftIO (ioError (userError "boom")) :: Fx () SomeException String)
+    caught `shouldBe` "caught"
+
+  it "runTotalIO crashes on a sync exception" do
+    res <- try @FxException $ runFx $
+      (runTotalIO (\_ -> ioError (userError "boom")) :: Fx () Void ())
+    case res of
+      Left (FxException _ (UncaughtExceptionFxExceptionReason _) _) -> pure ()
+      Left (FxException _ (ErrorCallFxExceptionReason _) _) -> pure ()
+      Left exc -> expectationFailure ("Wrong reason: " ++ show exc)
+      Right _ -> expectationFailure "sync exception was swallowed"
+
+  it "runExceptionalIO crashes on an unmatched sync exception" do
+    res <- try @FxException $ runFx $
+      absorbErr (const ()) $
+        (runExceptionalIO @PlainException (\_ -> ioError (userError "boom")) :: Fx () PlainException ())
+    case res of
+      Left (FxException _ (UncaughtExceptionFxExceptionReason _) _) -> pure ()
+      Left (FxException _ (ErrorCallFxExceptionReason _) _) -> pure ()
+      Left exc -> expectationFailure ("Wrong reason: " ++ show exc)
+      Right _ -> expectationFailure "unmatched sync exception was swallowed"
 
   it "worker-level async sweeps children and runs their releases" do
     -- A dead worker must not leave its children running: they get killed,
@@ -1030,6 +1267,25 @@ main = hspec do
       Left (FxException _ (AsyncFxExceptionReason _) _) -> return ()
       Left exc -> expectationFailure ("Wrong reason: " ++ show exc)
       Right () -> expectationFailure "foreign kill was swallowed"
+
+  it "An unmarked custom exception thrown with throwTo is treated as sync" do
+    resVar <- newEmptyMVar
+    let body :: Fx () Void ()
+        body = runTotalIO $ \_ -> threadDelay 5000000
+    runner <- forkIO (try @SomeException (runFx body) >>= putMVar resVar)
+    threadDelay 100000
+    throwTo runner PlainException
+    res <- timeout 2000000 (takeMVar resVar)
+    case res of
+      Nothing -> expectationFailure "run did not end"
+      Just (Right ()) -> expectationFailure "run returned instead of throwing"
+      Just (Left exc) ->
+        case fromException exc :: Maybe FxException of
+          Just (FxException _ (AsyncFxExceptionReason _) _) ->
+            expectationFailure "unmarked exception was classified as async"
+          Just (FxException _ (BugFxExceptionReason _) _) -> pure ()
+          Just (FxException _ (UncaughtExceptionFxExceptionReason _) _) -> pure ()
+          _ -> expectationFailure ("Unexpected exception: " ++ show exc)
 
   it "pure loop child does not block abandonment" do
     -- A child running pure Fx with no lifts stays killable: the reset mask
@@ -1354,7 +1610,7 @@ main = hspec do
     s1 <- Internal.starting <$> readTVarIO runState
     s1 `shouldBe` 1
     tid <- myThreadId
-    atomically (Internal.registerThread runState tid)
+    atomically (Internal.registerThread runState Nothing tid)
     s2 <- Internal.starting <$> readTVarIO runState
     s2 `shouldBe` 0
 
@@ -1396,7 +1652,7 @@ main = hspec do
     -- Cleanup-phase fork: runs inline and completes.
     atomically $ do
       void (Internal.registerIntent runState)
-      Internal.registerThread runState self
+      Internal.registerThread runState Nothing self
       void (Internal.enterCleanup runState self)
     r2 <- runAsync (async (pure 42 :: Internal.Fx () Void Int)) :: IO (Either SomeException (Either Void (Future Void Int)))
     case r2 of
@@ -1412,6 +1668,11 @@ data ReviewAsyncException = ReviewAsyncException String
 instance Exception ReviewAsyncException where
   toException = asyncExceptionToException
   fromException = asyncExceptionFromException
+
+data PlainException = PlainException
+  deriving stock (Show, Typeable)
+
+instance Exception PlainException
 
 -- the README example
 

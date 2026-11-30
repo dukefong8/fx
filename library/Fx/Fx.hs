@@ -14,6 +14,10 @@ module Fx.Fx
     registerThread,
     unregister,
     unregisterOwnership,
+    unregisterTree,
+    unregisterOwnershipTree,
+    unregisterTreeIO,
+    unregisterOwnershipTreeIO,
     takeSweepOwnership,
     enterCleanup,
     exitCleanup,
@@ -59,15 +63,17 @@ import GHC.Stack (CallStack, HasCallStack, callStack, prettyCallStack)
 -- 'owned' marks a kill that the runtime itself sent (sweep or cancel), so a
 -- 'ThreadKilled' can be told apart from a foreign one. 'cleanupDepth' is
 -- only consulted to decide whether a fork from inside a release runs inline
--- during teardown.
+-- during teardown. 'parent' records the forking thread, so a parent's exit
+-- can cancel its direct children.
 data ThreadPhase = ThreadPhase
   { owned :: !Bool,
-    cleanupDepth :: !Int
+    cleanupDepth :: !Int,
+    parent :: !(Maybe ThreadId)
   }
   deriving stock (Eq, Show)
 
 initialThreadPhase :: ThreadPhase
-initialThreadPhase = ThreadPhase False 0
+initialThreadPhase = ThreadPhase False 0 Nothing
 
 -- |
 -- Registry of the current run: live threads with their lifecycle phase,
@@ -207,8 +213,10 @@ mapTransformers fn (Fx m) = Fx (fn m)
 -- The runtime has no release action to run until the acquire returns.
 --
 -- A normal run return marks and cancels every live child, then returns
--- without joining its release. A release already in progress finishes after
--- the run returns. Abandonment and failure join instead.
+-- without joining its release. A thread's exit also marks and cancels its
+-- direct children, so a future cannot outlive its parent. A release already
+-- in progress finishes after the parent returns. Abandonment and failure
+-- join instead.
 --
 -- A @safe@ foreign call is not interruptible while it runs, so a thread
 -- blocked in one delays its own deliverer and the join.
@@ -285,7 +293,7 @@ runFxInIO (Fx m) = uninterruptibleMask $ \unmask -> do
             -- is recorded would leave the waiter with neither.
             uninterruptibleMask_ finalize
         )
-        (atomically (unregister runState tid))
+        (unregisterTreeIO runState tid)
 
   -- Registered by this thread under the entry mask before releasing the
   -- worker, so the worker cannot enter cleanup before registration and the
@@ -400,17 +408,64 @@ abortIntent :: TVar RunState -> STM ()
 abortIntent runState = modifyTVar' runState \rs -> rs {starting = starting rs - 1}
 
 -- |
--- Record a forked thread, resolving the intent announced with
--- 'registerIntent'. Never rejects: a rejected parked child would be
--- unkillable, so the check lives before the fork instead.
-registerThread :: TVar RunState -> ThreadId -> STM ()
-registerThread runState tid =
-  modifyTVar' runState \rs -> rs {starting = starting rs - 1, live = Map.insert tid initialThreadPhase (live rs)}
+-- Record a forked thread with the thread that forked it, resolving the
+-- intent announced with 'registerIntent'. Never rejects: a rejected parked
+-- child would be unkillable, so the check lives before the fork instead.
+registerThread :: TVar RunState -> Maybe ThreadId -> ThreadId -> STM ()
+registerThread runState parent tid =
+  modifyTVar' runState \rs ->
+    rs
+      { starting = starting rs - 1,
+        live = Map.insert tid (ThreadPhase False 0 parent) (live rs)
+      }
+
+-- |
+-- Direct children of a registered thread.
+childrenOf :: ThreadId -> RunState -> [ThreadId]
+childrenOf tid rs =
+  [child | (child, phase) <- Map.toAscList (live rs), parent phase == Just tid]
+
+-- |
+-- Mark a list of threads runtime-owned in the registry.
+markChildrenOwned :: [ThreadId] -> Map.Map ThreadId ThreadPhase -> Map.Map ThreadId ThreadPhase
+markChildrenOwned children initial =
+  foldl' (\m child -> Map.adjust (\p -> p {owned = True}) child m) initial children
+
+-- |
+-- Remove a thread and mark its direct children runtime-owned. The caller
+-- delivers the returned kills. The parent exits without joining them.
+unregisterTree :: TVar RunState -> ThreadId -> STM [ThreadId]
+unregisterTree runState tid = do
+  rs <- readTVar runState
+  let children = childrenOf tid rs
+  writeTVar runState rs {live = markChildrenOwned children (Map.delete tid (live rs))}
+  pure children
+
+-- |
+-- Remove a thread, report its ownership, and mark its direct children
+-- runtime-owned, so a parent's death can tell a runtime kill from a foreign
+-- one and cancel the children in the same step.
+unregisterOwnershipTree :: TVar RunState -> ThreadId -> STM (Maybe Bool, [ThreadId])
+unregisterOwnershipTree runState tid = do
+  rs <- readTVar runState
+  case Map.lookup tid (live rs) of
+    Nothing -> pure (Nothing, [])
+    Just phase -> do
+      let children = childrenOf tid rs
+      writeTVar runState rs {live = markChildrenOwned children (Map.delete tid (live rs))}
+      pure (Just (owned phase), children)
 
 -- |
 -- Remove a thread from the registry.
 unregister :: TVar RunState -> ThreadId -> STM ()
 unregister runState tid = modifyTVar' runState \rs -> rs {live = Map.delete tid (live rs)}
+
+-- |
+-- Remove a thread and cancel its direct children without joining them.
+unregisterTreeIO :: TVar RunState -> ThreadId -> IO ()
+unregisterTreeIO runState tid = uninterruptibleMask_ do
+  children <- atomically (unregisterTree runState tid)
+  mapM_ (forkDeliver "fx-parent-cancel" runState) children
 
 -- |
 -- Atomically remove a thread and report whether its kill was runtime-owned,
@@ -423,6 +478,15 @@ unregisterOwnership runState tid = do
     Just phase -> do
       writeTVar runState rs {live = Map.delete tid (live rs)}
       pure (Just (owned phase))
+
+-- |
+-- Remove a thread, report ownership, and cancel its direct children without
+-- joining them.
+unregisterOwnershipTreeIO :: TVar RunState -> ThreadId -> IO (Maybe Bool)
+unregisterOwnershipTreeIO runState tid = uninterruptibleMask_ do
+  (ownership, children) <- atomically (unregisterOwnershipTree runState tid)
+  mapM_ (forkDeliver "fx-parent-cancel" runState) children
+  pure ownership
 
 -- |
 -- Remove the sweeper from the registry when no runtime kill owns it and it

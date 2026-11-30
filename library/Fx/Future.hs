@@ -55,11 +55,12 @@ mapImpl fn (Future tid m) = Future tid (fn m)
 -- Normal errors (the explicit @err@ parameter) will only propagate
 -- if you use `await` at some point.
 --
--- A child future is owned by the run. When the run returns normally, any
--- live child is marked runtime-owned and canceled; a release already in
--- progress is allowed to finish after the run returns. The run does not wait
--- for that release. Await the future if you need its result, or if its
--- release must finish before the run returns.
+-- A child future is owned by the parent that forked it. When the parent
+-- returns or is canceled, its direct children are marked runtime-owned and
+-- canceled; a release already in progress is allowed to finish. A normal
+-- run return does the same for every live child. Neither path joins the
+-- release. Await the future if you need its result, or if its release must
+-- finish before the parent returns.
 async :: Fx env err res -> Fx env err' (Future err res)
 async (Fx m) =
   Fx $ ReaderT $ \(FxEnv runIO unmask crash runState env) -> lift $ do
@@ -72,7 +73,7 @@ async (Fx m) =
         handler = \case
           ThreadKilled -> do
             self <- myThreadId
-            ownership <- atomically (unregisterOwnership runState self)
+            ownership <- unregisterOwnershipTreeIO runState self
             -- The inner path already classified the kills it observed, so an
             -- entry still present here means the kill landed outside that
             -- scope. A runtime-owned kill is the sweep's or a cancel's:
@@ -159,7 +160,7 @@ async (Fx m) =
               labelThread tid "fx-child"
 
               let childCrash stack tids dls = crash stack (tid : tids) dls
-                  removeSelf = atomically (unregister runState tid)
+                  removeSelf = unregisterTreeIO runState tid
 
                   -- Death classification is atomic remove-and-report, so the verdict
                   -- never observes a claim committed after the check. A claimed
@@ -197,7 +198,7 @@ async (Fx m) =
                         atomically (putTMVar futureVar (first Just res))
                   )
                   ( \exc -> return $ do
-                      phase <- atomically (unregisterOwnership runState tid)
+                      phase <- unregisterOwnershipTreeIO runState tid
                       handlePhase phase exc
                       atomically (putTMVar futureVar (Left Nothing))
                   )
@@ -206,7 +207,7 @@ async (Fx m) =
           -- `childReady` so the child never runs ahead of registration. The
           -- sweep waits on in-flight intents before snapshotting, so a fork
           -- racing teardown is either recorded (hence killed) or refused.
-          atomically (registerThread runState tid)
+          atomically (registerThread runState (Just self) tid)
           putMVar childReady ()
           pure (Future (Just tid) (Compose (readTMVar futureVar)))
 

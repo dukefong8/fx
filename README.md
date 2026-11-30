@@ -18,7 +18,7 @@ Which is a `Monad` among other things.
 
 And it performs, because it is implemented simply as a modification of the Reader pattern.
 
-It supports leakless structured concurrency declarable via `Alternative` and `Applicative` interfaces. Similar to the `Concurrently` abstraction from [`async`](https://hackage.haskell.org/package/async). It does not lose threads or errors. The errors get compile-time checked to be handled. A child future is owned by the run. When the run returns normally, any live future is canceled and its release is allowed to finish after the run returns.
+It supports leakless structured concurrency declarable via `Alternative` and `Applicative` interfaces. Similar to the `Concurrently` abstraction from [`async`](https://hackage.haskell.org/package/async). It does not lose threads or errors. The errors get compile-time checked to be handled. A child future is owned by its parent. When a parent future finishes or is canceled, its direct children are canceled. When the run returns, every live future is canceled. A release already in progress is allowed to finish after the parent returns.
 
 It provides for leakless resource management via the type:
 

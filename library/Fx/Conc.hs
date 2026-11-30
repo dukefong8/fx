@@ -23,7 +23,12 @@ instance Applicative (Conc env err) where
   pure = Conc . pure
   (<*>) (Conc m1) (Conc m2) = Conc do
     future1 <- Future.async m1
-    res2 <- m2
+    -- If m2 fails with a typed error, its branch short-circuits the do
+    -- block. Cancel the sibling future explicitly; otherwise it keeps
+    -- running until the whole run returns.
+    res2 <- m2 `catchError` \err -> do
+      Future.cancel future1
+      throwError err
     res1 <- Future.await future1
     return (res1 res2)
 
