@@ -1191,6 +1191,68 @@ main = hspec do
     st3 <- atomically (Internal.claimStateOf runState helper)
     st3 `shouldBe` Just Internal.Delivered
 
+  it "unit: registerIntent refuses during teardown and after close" do
+    openState <- newTVarIO (Internal.RunState Map.empty 0 False False)
+    intent <- atomically (Internal.registerIntent openState)
+    intent `shouldBe` Internal.Starting
+    closingState <- newTVarIO (Internal.RunState Map.empty 0 True False)
+    intent2 <- atomically (Internal.registerIntent closingState)
+    intent2 `shouldBe` Internal.RunClosing
+    closedState <- newTVarIO (Internal.RunState Map.empty 0 False True)
+    intent3 <- atomically (Internal.registerIntent closedState)
+    intent3 `shouldBe` Internal.RunClosed
+
+  it "unit: cancel routes through the claim protocol" do
+    self <- myThreadId
+    runState <- newTVarIO (Internal.RunState Map.empty 0 False False)
+    helper <- forkIO (forever (threadDelay 1000000))
+    deferred <- forkIO (forever (threadDelay 1000000))
+    atomically $ do
+      void (Internal.registerIntent runState)
+      Internal.registerThread runState helper
+      void (Internal.registerIntent runState)
+      Internal.registerThread runState self
+      void (Internal.registerIntent runState)
+      Internal.registerThread runState deferred
+    -- Body-phase target: kill now.
+    a1 <- atomically (Internal.claimForCancel runState helper)
+    a1 `shouldBe` Internal.CancelNow
+    -- Already claimed: hands off to the sweep that claimed it.
+    a2 <- atomically (Internal.claimForCancel runState helper)
+    a2 `shouldBe` Internal.CancelHandled
+    -- In-cleanup target: defer to the outermost cleanup exit.
+    void (atomically (Internal.enterCleanup runState deferred))
+    a3 <- atomically (Internal.claimForCancel runState deferred)
+    a3 `shouldBe` Internal.CancelDeferred
+    killThread helper
+    killThread deferred
+    -- Missing target: gone.
+    gone <- forkIO (pure ())
+    threadDelay 100000
+    a4 <- atomically (Internal.claimForCancel runState gone)
+    a4 `shouldBe` Internal.CancelGone
+
+  it "unit: cleanup enter and exit track depth and deferral" do
+    self <- myThreadId
+    runState <- newTVarIO (Internal.RunState Map.empty 0 False False)
+    atomically $ do
+      void (Internal.registerIntent runState)
+      Internal.registerThread runState self
+    -- Unclaimed entry: no absorb needed.
+    c1 <- atomically (Internal.enterCleanup runState self)
+    c1 `shouldBe` False
+    -- Outermost exit with nothing pending: no honour.
+    h1 <- atomically (Internal.exitCleanup runState self)
+    h1 `shouldBe` False
+    -- In-cleanup cancel defers to the outermost exit and marks delivery.
+    atomically $ do
+      void (Internal.enterCleanup runState self)
+      void (Internal.claimForCancel runState self)
+    h2 <- atomically (Internal.exitCleanup runState self)
+    h2 `shouldBe` True
+    st <- atomically (Internal.claimStateOf runState self)
+    st `shouldBe` Just Internal.Delivered
+
   -- Async refusal paths, driven through a fabricated environment so the
   -- registry is fully controlled and no real run is involved.
   it "unit: async on a closed run fails loudly" do
