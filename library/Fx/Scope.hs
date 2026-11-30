@@ -43,9 +43,12 @@ instance Monad (Scope err) where
         Left e -> pure (Left e)
         -- Teardown dispatch is pinned so it does not depend on the ambient mask.
         Right (env, Fx rel1) -> uninterruptibleMask_ $ do
+          -- A rollback release is runtime cleanup, whatever policy the
+          -- acquisition was dispatched with. Pin both the leaf policy and
+          -- the restore field so a pending kill cannot skip it.
           let runRel1 =
                 withCleanupPhase unmask live $
-                  void (runExceptT (runReaderT rel1 (FxEnv runIO unmask crash live ())))
+                  void (runExceptT (runReaderT rel1 (FxEnv uninterruptibleMask_ uninterruptibleMask_ crash live ())))
           r2 <- (do
             Scope (Fx m2) <- evaluate (f env)
             runExceptT (runReaderT m2 (FxEnv runIO unmask crash live ()))
@@ -60,17 +63,20 @@ instance Monad (Scope err) where
 -- the second still runs, and a throw from the second replaces the first.
 andReleases :: Fx () err () -> Fx () err () -> Fx () err ()
 andReleases (Fx later) (Fx earlier) =
-  Fx $ ReaderT $ \(FxEnv runIO unmask crash live ()) -> ExceptT $
+  Fx $ ReaderT $ \(FxEnv _ _ crash live ()) -> ExceptT $
     uninterruptibleMask_ $ do
+      -- Releases are runtime cleanup: pin both the leaf policy and the
+      -- restore field at every release dispatch site.
+      let releaseEnv = FxEnv uninterruptibleMask_ uninterruptibleMask_ crash live ()
       firstResult <-
-        runExceptT (runReaderT later (FxEnv runIO unmask crash live ()))
-          `onException` void (runExceptT (runReaderT earlier (FxEnv runIO unmask crash live ())))
+        runExceptT (runReaderT later releaseEnv)
+          `onException` void (runExceptT (runReaderT earlier releaseEnv))
       case firstResult of
         Left firstError -> do
-          _ <- runExceptT (runReaderT earlier (FxEnv runIO unmask crash live ()))
+          _ <- runExceptT (runReaderT earlier releaseEnv)
           pure (Left firstError)
         Right () ->
-          runExceptT (runReaderT earlier (FxEnv runIO unmask crash live ()))
+          runExceptT (runReaderT earlier releaseEnv)
 
 instance Bifunctor Scope where
   bimap lf rf (Scope m) = Scope (bimap lf (bimap rf (first lf)) m)
@@ -130,17 +136,18 @@ scoping (Scope (Fx acquire)) (Fx fx) =
   Fx $
     ReaderT $
       \(FxEnv _ unmask crash live _) -> ExceptT $ uninterruptibleMask_ $ do
-        -- Acquisition and release run under 'MaskedInterruptible', the
-        -- standard 'bracket' masking state: asynchronous exceptions are
-        -- deferred between steps but can still interrupt a blocking
-        -- operation. The body keeps the ambient unmasking policy.
-        let cleanupFxEnv = FxEnv mask_ unmask crash live ()
+        -- Release cleanup is runtime cleanup: pin both the user-IO policy
+        -- and the restore function to 'uninterruptibleMask_', so a pending
+        -- kill cannot fire inside a release or between its steps. The
+        -- enclosing 'uninterruptibleMask_' keeps the composition between
+        -- phases async-safe; 'mask_' cannot lower it.
+        let cleanupFxEnv = FxEnv uninterruptibleMask_ uninterruptibleMask_ crash live ()
         acquisition <- runExceptT (runReaderT acquire cleanupFxEnv)
         case acquisition of
           Left err -> return (Left err)
           -- Everything from acquisition on stays inside 'uninterruptibleMask_'
           -- so a cancel cannot skip cleanup between acquisition, the body and
-          -- the release. Release leaves still unmask via 'mask_'.
+          -- the release.
           Right (env, (Fx release)) -> do
             let runRelease = runExceptT (runReaderT release cleanupFxEnv)
             resOrErr <- runExceptT (runReaderT fx (FxEnv unmask unmask crash live env)) `onException` withCleanupPhase unmask live runRelease

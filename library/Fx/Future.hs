@@ -112,7 +112,10 @@ async (Fx m) =
               -- classification is identical, with no registry entry to
               -- remove or consult — any kill observed here is foreign, so
               -- it is posted as an async fatal.
-              unmask do
+              -- This runs inside a release: do not unmask. A pending
+              -- runtime-owned kill would otherwise fire here and abort the
+              -- rest of the release.
+              id do
                 let inlineCrash stack tids dls = crash stack (self : tids) dls
                     postInline exc = case fromException exc of
                       Just (asyncExc :: SomeAsyncException) ->
@@ -130,7 +133,7 @@ async (Fx m) =
                 join $
                   catch
                     ( do
-                        res <- runExceptT (runReaderT m (FxEnv runIO unmask inlineCrash runState env))
+                        res <- runExceptT (runReaderT m (FxEnv uninterruptibleMask_ uninterruptibleMask_ inlineCrash runState env))
                         return $ do
                           atomically (putTMVar futureVar (first Just res))
                     )

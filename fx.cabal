@@ -138,3 +138,15 @@ test-suite test
     hspec >=2.11 && <3,
     monad-parallel,
     rerebase <2,
+
+test-suite probe
+  import: test
+  type: exitcode-stdio-1.0
+  hs-source-dirs: test
+  main-is: AsyncPolicyProbe.hs
+  build-depends:
+    base,
+    fx,
+    fx:fx-internal,
+    monad-parallel,
+    stm,
