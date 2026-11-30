@@ -621,6 +621,113 @@ main = hspec do
     secondReleased <- readIORef secondReleasedRef
     secondReleased `shouldBe` True
 
+  it "Conc race cancels a blocked acquire and runs its releases" do
+    loserSecondEnteredVar <- newEmptyMVar
+    loserGateVar <- newEmptyMVar
+    firstReleasedRef <- newIORef False
+    thirdRanRef <- newIORef False
+    loserBodyRanRef <- newIORef False
+    let firstScope :: Scope Void ()
+        firstScope = do
+          _ <- acquire (pure () :: Fx () Void ())
+          _ <- registerRelease ((runTotalIO $ \_ -> writeIORef firstReleasedRef True) :: Fx () Void ())
+          pure ()
+        secondScope :: Scope Void ()
+        secondScope = do
+          _ <- acquire
+            ( (runTotalIO $ \_ -> do
+                 putMVar loserSecondEnteredVar ()
+                 takeMVar loserGateVar
+                 pure ()
+              ) :: Fx () Void ()
+            )
+          pure ()
+        thirdScope :: Scope Void ()
+        thirdScope = do
+          _ <- acquire
+            ( (runTotalIO $ \_ -> writeIORef thirdRanRef True) :: Fx () Void ()
+            )
+          pure ()
+        loser :: Fx () Void ()
+        loser =
+          scoping (firstScope >> secondScope >> thirdScope) $
+            runTotalIO $ \_ -> writeIORef loserBodyRanRef True
+        winner :: Fx () Void ()
+        winner = runTotalIO $ \_ -> takeMVar loserSecondEnteredVar
+        body :: Fx () Void ()
+        body = void $ concurrently $ \lift -> lift winner <|> lift loser
+    res <- timeout 2000000 (try @SomeException (runFx body))
+    case res of
+      Just (Right ()) -> pure ()
+      Just (Left exc) -> expectationFailure ("race failed: " ++ show exc)
+      Nothing -> expectationFailure "race hung"
+    released <- pollUntil 2000000 (readIORef firstReleasedRef)
+    released `shouldBe` True
+    thirdRan <- readIORef thirdRanRef
+    thirdRan `shouldBe` False
+    loserBodyRan <- readIORef loserBodyRanRef
+    loserBodyRan `shouldBe` False
+
+  it "Conc applicative runs every release when an async lands in one" do
+    workerTidVar <- newEmptyMVar
+    releaseAStartedVar <- newEmptyMVar
+    releaseBStartedVar <- newEmptyMVar
+    gateAVar <- newEmptyMVar
+    gateBVar <- newEmptyMVar
+    releasedARef <- newIORef False
+    releasedBRef <- newIORef False
+    resVar <- newEmptyMVar
+    let scopeA :: Scope Void ()
+        scopeA = do
+          _ <- acquire (pure () :: Fx () Void ())
+          _ <- registerRelease
+            ( (runTotalIO $ \_ -> do
+                 putMVar releaseAStartedVar ()
+                 takeMVar gateAVar
+                 writeIORef releasedARef True
+              ) :: Fx () Void ()
+            )
+          pure ()
+        scopeB :: Scope Void ()
+        scopeB = do
+          _ <- acquire (pure () :: Fx () Void ())
+          _ <- registerRelease
+            ( (runTotalIO $ \_ -> do
+                 putMVar releaseBStartedVar ()
+                 takeMVar gateBVar
+                 writeIORef releasedBRef True
+              ) :: Fx () Void ()
+            )
+          pure ()
+        body :: Fx () Void ()
+        body = do
+          runTotalIO $ \_ -> myThreadId >>= putMVar workerTidVar
+          void $ concurrently $ \lift ->
+            (,) <$> lift (scoping scopeA (pure ())) <*> lift (scoping scopeB (pure ()))
+    _ <- forkIO (try @SomeException (runFx body) >>= putMVar resVar)
+    workerTid <- takeMVar workerTidVar
+    takeMVar releaseBStartedVar
+    takeMVar releaseAStartedVar
+    _ <- forkIO (throwTo workerTid (ReviewAsyncException "conc-release"))
+    threadDelay 50000
+    putMVar gateBVar ()
+    putMVar gateAVar ()
+    res <- timeout 2000000 (takeMVar resVar)
+    case res of
+      Nothing -> expectationFailure "run did not end"
+      Just (Right ()) -> expectationFailure "async was swallowed"
+      Just (Left exc) ->
+        case fromException exc :: Maybe ReviewAsyncException of
+          Just (ReviewAsyncException "conc-release") -> pure ()
+          Nothing ->
+            case fromException exc :: Maybe FxException of
+              Just (FxException _ (AsyncFxExceptionReason _) _) -> pure ()
+              _ -> expectationFailure ("Unexpected exception: " ++ show exc)
+    releasedA <- pollUntil 2000000 (readIORef releasedARef)
+    releasedA `shouldBe` True
+    releasedB <- pollUntil 2000000 (readIORef releasedBRef)
+    releasedB `shouldBe` True
+
   it "Custom async in a future child surfaces with the async reason" do
     -- A non-ThreadKilled asynchronous exception must still fill the future,
     -- or an awaiter would see an STM-blocked bug instead of the child failure.
