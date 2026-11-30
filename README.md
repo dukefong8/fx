@@ -28,6 +28,12 @@ data Scope err env
 
 Which is an adaptation of the `Managed` abstraction from the [`managed`](https://hackage.haskell.org/package/managed) library.
 
+A registered release always runs, even when a later acquisition in the same
+chain is interrupted and its async is rethrown. An acquire that allocates
+before it returns its release must handle its own rollback if it can be
+interrupted in between. The runtime has no release action to run until the
+acquire returns its release.
+
 Inspired by principles like [Ports and Adapters](https://en.wikipedia.org/wiki/Hexagonal_architecture_(software)) (Hexagonal Architecture), `fx` helps isolate the infrastructure concerns from pure domain logic.
 
 It is particularly useful for applications with:
