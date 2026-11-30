@@ -572,6 +572,55 @@ main = hspec do
     bodyRan <- readIORef bodyRanRef
     bodyRan `shouldBe` False
 
+  it "Async during chained releases is rethrown and runs every release" do
+    workerTidVar <- newEmptyMVar
+    releaseStartedVar <- newEmptyMVar
+    gateVar <- newEmptyMVar
+    firstReleasedRef <- newIORef False
+    secondReleasedRef <- newIORef False
+    resVar <- newEmptyMVar
+    let firstScope :: Scope Void ()
+        firstScope = do
+          _ <- acquire (pure () :: Fx () Void ())
+          _ <- registerRelease ((runTotalIO $ \_ -> writeIORef firstReleasedRef True) :: Fx () Void ())
+          pure ()
+        secondScope :: Scope Void ()
+        secondScope = do
+          _ <- acquire (pure () :: Fx () Void ())
+          _ <- registerRelease
+            ( (runTotalIO $ \_ -> do
+                 putMVar releaseStartedVar ()
+                 takeMVar gateVar
+                 writeIORef secondReleasedRef True
+              ) :: Fx () Void ()
+            )
+          pure ()
+        body :: Fx () Void ()
+        body = do
+          runTotalIO $ \_ -> myThreadId >>= putMVar workerTidVar
+          scoping (firstScope >> secondScope) (pure ())
+    _ <- forkIO (try @SomeException (runFx body) >>= putMVar resVar)
+    workerTid <- takeMVar workerTidVar
+    takeMVar releaseStartedVar
+    _ <- forkIO (throwTo workerTid (ReviewAsyncException "release-chain"))
+    threadDelay 50000
+    putMVar gateVar ()
+    res <- timeout 2000000 (takeMVar resVar)
+    case res of
+      Nothing -> expectationFailure "run did not end"
+      Just (Right ()) -> expectationFailure "async was swallowed"
+      Just (Left exc) ->
+        case fromException exc :: Maybe ReviewAsyncException of
+          Just (ReviewAsyncException "release-chain") -> pure ()
+          Nothing ->
+            case fromException exc :: Maybe FxException of
+              Just (FxException _ (AsyncFxExceptionReason _) _) -> pure ()
+              _ -> expectationFailure ("Unexpected exception: " ++ show exc)
+    firstReleased <- readIORef firstReleasedRef
+    firstReleased `shouldBe` True
+    secondReleased <- readIORef secondReleasedRef
+    secondReleased `shouldBe` True
+
   it "Custom async in a future child surfaces with the async reason" do
     -- A non-ThreadKilled asynchronous exception must still fill the future,
     -- or an awaiter would see an STM-blocked bug instead of the child failure.
