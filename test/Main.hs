@@ -524,39 +524,48 @@ main = hspec do
     secondSample <- readIORef ticksRef
     secondSample `shouldBe` firstSample
 
-  it "Acquire chain releases the earlier resource on async and rethrows" do
-    startedVar <- newEmptyMVar
+  it "Three chained acquires release the first and skip the third on async" do
+    secondEnteredVar <- newEmptyMVar
     gateVar <- newEmptyMVar
-    releasedRef <- newIORef False
+    firstReleasedRef <- newIORef False
+    thirdRanRef <- newIORef False
     resVar <- newEmptyMVar
     let firstScope :: Scope Void ()
         firstScope = do
           _ <- acquire (pure () :: Fx () Void ())
-          _ <- registerRelease ((runTotalIO $ \_ -> writeIORef releasedRef True) :: Fx () Void ())
+          _ <- registerRelease ((runTotalIO $ \_ -> writeIORef firstReleasedRef True) :: Fx () Void ())
           pure ()
         secondScope :: Scope Void ()
         secondScope = do
           _ <- acquire
             ( (runTotalIO $ \_ -> do
-                 putMVar startedVar ()
+                 putMVar secondEnteredVar ()
                  takeMVar gateVar
                  pure ()
               ) :: Fx () Void ()
             )
           pure ()
+        thirdScope :: Scope Void ()
+        thirdScope = do
+          _ <- acquire
+            ( (runTotalIO $ \_ -> writeIORef thirdRanRef True) :: Fx () Void ()
+            )
+          pure ()
         body :: Fx () Void ()
-        body = scoping (firstScope >> secondScope) (pure ())
+        body = scoping (firstScope >> secondScope >> thirdScope) (pure ())
     runner <- forkIO (try @ReviewAsyncException (runFx body) >>= putMVar resVar)
-    takeMVar startedVar
-    throwTo runner (ReviewAsyncException "acquire-chain")
-    released <- pollUntil 2000000 (readIORef releasedRef)
+    takeMVar secondEnteredVar
+    throwTo runner (ReviewAsyncException "three-acquire")
+    released <- pollUntil 2000000 (readIORef firstReleasedRef)
     released `shouldBe` True
+    thirdRan <- readIORef thirdRanRef
+    thirdRan `shouldBe` False
     res <- timeout 2000000 (takeMVar resVar)
     case res of
-      Just (Left (ReviewAsyncException "acquire-chain")) -> pure ()
+      Just (Left (ReviewAsyncException "three-acquire")) -> pure ()
       Just (Right ()) -> expectationFailure "async was swallowed"
       Just (Left exc) -> expectationFailure ("Unexpected exception: " ++ show exc)
-      Nothing -> expectationFailure "run did not end"
+      Nothing -> expectationFailure "blocked second acquire was not killed promptly"
 
   it "Custom async in a future child surfaces with the async reason" do
     -- A non-ThreadKilled asynchronous exception must still fill the future,
