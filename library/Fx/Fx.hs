@@ -617,7 +617,10 @@ forkDeliver label runState tid =
 -- which blocks until delivery, and the sweep then records 'Delivered'.
 -- A swallowed 'ThreadKilled' is rechecked against the registry: only the
 -- claimed kill may stand in for it, a foreign kill is rethrown so the
--- release never runs under a mistaken absorb.
+-- release never runs under a mistaken absorb. A rolled-back claim
+-- ('Unclaimed') cannot stand in for a delivered one: the target waits for
+-- 'Delivered', so a cancel must hand delivery to a private deliverer that
+-- marks it even if the canceler dies.
 absorbClaim :: (forall a. IO a -> IO a) -> TVar RunState -> IO ()
 absorbClaim unmask runState = do
   tid <- myThreadId

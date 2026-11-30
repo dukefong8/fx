@@ -1363,6 +1363,39 @@ main = hspec do
     st2 <- atomically (Internal.claimStateOf runState helper)
     st2 `shouldBe` Just Internal.Delivered
 
+  it "unit: absorb waits for Delivered, so a rolled-back claim hangs" do
+    -- The mask+rollback alternative unclaims a target when the canceler is
+    -- killed. If the target already absorbed the claimed kill, its absorb
+    -- waits for Delivered; Unclaimed never satisfies it, so the release
+    -- hangs. The private deliverer's mark is what makes the guarantee hold.
+    self <- myThreadId
+    runState <- newTVarIO (Internal.RunState Map.empty 0 False False)
+    atomically $ do
+      void (Internal.registerIntent runState)
+      Internal.registerThread runState self
+    claimed <- atomically (Internal.claimForCancel runState self)
+    claimed `shouldBe` Internal.CancelNow
+    atomically (Internal.unclaimClaim runState self)
+    -- absorbClaim alone can catch the delivered kill before the deliverer
+    -- records Delivered; the production path retries via
+    -- absorbClaimDeferring, so the test retries too.
+    let absorbLoop = do
+          outcome <- try (Internal.absorbClaim id runState) :: IO (Either SomeException ())
+          case outcome of
+            Right () -> pure ()
+            Left exc -> case fromException exc of
+              -- Only the claimed-kill race (absorb caught the kill before
+              -- the deliverer marked Delivered) retries. The timeout's own
+              -- exception must propagate, or the loop never ends.
+              Just ThreadKilled -> absorbLoop
+              _ -> throwIO exc
+    rolledBack <- timeout 100000 absorbLoop
+    rolledBack `shouldBe` Nothing
+    -- Delivered, as the private deliverer records it, satisfies the wait.
+    Internal.forkDeliver "test-deliver" runState self
+    delivered <- timeout 1000000 absorbLoop
+    delivered `shouldBe` Just ()
+
   it "unit: cleanup enter and exit track depth and deferral" do
     self <- myThreadId
     runState <- newTVarIO (Internal.RunState Map.empty 0 False False)

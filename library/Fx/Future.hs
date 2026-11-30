@@ -235,7 +235,9 @@ await (Future _ m) =
 -- target to its claim's deliverer. The kill is handed to a private deliverer
 -- and the call returns after claiming, so the caller stays killable; a target
 -- in an uninterruptible mask delays the deliverer, not this call. The target
--- still receives the kill and runs its release when it accepts it.
+-- still receives the kill and runs its release when it accepts it. A mask
+-- plus rollback would leave the target waiting for 'Delivered' after it has
+-- already absorbed the kill; the deliverer's mark is what closes that.
 cancel :: Future err res -> Fx env err' ()
 cancel (Future Nothing _) = return ()
 cancel (Future (Just tid) _) =
