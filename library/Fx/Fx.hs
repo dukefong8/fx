@@ -27,7 +27,6 @@ module Fx.Fx
     waitForChange,
     deliverClaim,
     claimForCancel,
-    awaitQuiescence,
     absorbClaim,
     recheckAbsorb,
 
@@ -583,15 +582,6 @@ claimForCancel runState tid = do
         | otherwise -> do
             writeTVar runState rs {live = Map.insert tid (ThreadPhase depth Unclaimed True) (live rs)}
             pure CancelDeferred
-
--- |
--- Wait for registry quiescence without touching it: no claims, no closing.
--- Stays off success and typed-error paths so fire-and-forget children keep
--- their contract.
-awaitQuiescence :: TVar RunState -> STM ()
-awaitQuiescence runState = do
-  rs <- readTVar runState
-  unless (Map.null (live rs) && starting rs == 0) retry
 
 -- |
 -- Wait for the claimed kill and swallow it, so the following release runs
