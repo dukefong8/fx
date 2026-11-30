@@ -91,6 +91,10 @@ async (Fx m) =
       self <- myThreadId
       intent <- atomically (registerIntent runState)
       case intent of
+        -- The run is over: forking now is a bug in the forker. Fail loudly
+        -- so the leak is found instead of silently detaching into a dead
+        -- registry.
+        RunClosed -> throwIO (ErrorCall "fx: run closed")
         -- Teardown has started: fail into it instead of forking a child no
         -- sweep would ever see. A cleanup-phase fork (a release fanning
         -- out) runs inline instead: refusing would abort the release with

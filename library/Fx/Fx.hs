@@ -87,11 +87,13 @@ initialThreadPhase = ThreadPhase 0 Unclaimed False
 
 -- |
 -- Registry of the current run: live threads with their lifecycle phase,
--- in-flight forks not yet recorded, and whether teardown has started.
+-- in-flight forks not yet recorded, whether teardown has started, and
+-- whether the run is over. A closed registry rejects every new fork loudly.
 data RunState = RunState
   { live :: !(Map.Map ThreadId ThreadPhase),
     starting :: !Int,
-    closing :: !Bool
+    closing :: !Bool,
+    closed :: !Bool
   }
   deriving stock (Eq, Show)
 
@@ -100,6 +102,7 @@ data RunState = RunState
 data Starting
   = Starting
   | RunClosing
+  | RunClosed
   deriving stock (Eq, Show)
 
 -- |
@@ -248,7 +251,7 @@ runFxInIO :: (HasCallStack) => Fx () Void res -> IO res
 runFxInIO (Fx m) = uninterruptibleMask $ \unmask -> do
   fatalErrChan <- newTQueueIO
   resVar <- newEmptyTMVarIO
-  runState <- newTVarIO (RunState Map.empty 0 False)
+  runState <- newTVarIO (RunState Map.empty 0 False False)
   workerReady <- newEmptyMVar
 
   workerTid <- forkIO $ do
@@ -334,12 +337,17 @@ runFxInIO (Fx m) = uninterruptibleMask $ \unmask -> do
           -- The waiter was abandoned from outside or failed unexpectedly.
           -- Kill the worker's threads before leaving so none outlive the run.
           abandonRun runState
+          atomically (modifyTVar' runState \rs -> rs {closed = True})
           case fromException exc of
             Just (_ :: SomeAsyncException) ->
               throwIO exc
             Nothing ->
               throwIO (FxException [] (BugFxExceptionReason (Strings.failedWaitingForFinalResult exc)) callStack)
       )
+  -- The run is over: no new fork may be recorded into this registry. Mark
+  -- it closed so a leaked post-run fork fails loudly instead of silently
+  -- detaching into a dead registry.
+  atomically (modifyTVar' runState \rs -> rs {closed = True})
   case outcome of
     Left fatalErr -> do
       abandonRun runState
@@ -394,15 +402,18 @@ abandonRun runState = uninterruptibleMask_ do
 -- Announce a fork before forking, so a concurrent sweep waits for the
 -- child to be recorded instead of snapshotting past it. 'Starting' means
 -- the fork may proceed, 'RunClosing' means teardown has started and the
--- forker must fail into it instead of forking.
+-- forker must fail into it instead of forking, and 'RunClosed' means the
+-- run is over and forking is a bug in the forker.
 registerIntent :: TVar RunState -> STM Starting
 registerIntent runState = do
   rs <- readTVar runState
-  if closing rs
-    then pure RunClosing
-    else do
-      writeTVar runState rs {starting = starting rs + 1}
-      pure Starting
+  if closed rs
+    then pure RunClosed
+    else if closing rs
+      then pure RunClosing
+      else do
+        writeTVar runState rs {starting = starting rs + 1}
+        pure Starting
 
 -- |
 -- Withdraw a fork intent announced with 'registerIntent' when the fork

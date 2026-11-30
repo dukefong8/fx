@@ -4,7 +4,9 @@ import Control.Monad (forever)
 import Control.Monad.Parallel (bindM2)
 import qualified Data.Map.Strict as Map
 import Fx
-import Fx.Fx (RunState (..), Starting (..), SweepStep (..), claimForSweep, enterCleanup, registerIntent, registerThread, snapshotRunState, waitForChange)
+import qualified Fx.Fx as Internal
+import Fx.Future (Future, async, await)
+import Fx.Prelude (runExceptT, runReaderT)
 import Fx.Scope (decideClaimedExit)
 import Test.Hspec
 import Prelude hiding (choose, IOError)
@@ -982,14 +984,14 @@ main = hspec do
   -- they use fabricated registries and never touch a live run. No public
   -- API change is needed to pin the transitions.
   it "unit: fork intent announces and resolves" do
-    runState <- newTVarIO (RunState Map.empty 0 False)
-    intent <- atomically (registerIntent runState)
-    intent `shouldBe` Starting
-    s1 <- starting <$> readTVarIO runState
+    runState <- newTVarIO (Internal.RunState Map.empty 0 False False)
+    intent <- atomically (Internal.registerIntent runState)
+    intent `shouldBe` Internal.Starting
+    s1 <- Internal.starting <$> readTVarIO runState
     s1 `shouldBe` 1
     tid <- myThreadId
-    atomically (registerThread runState tid)
-    s2 <- starting <$> readTVarIO runState
+    atomically (Internal.registerThread runState tid)
+    s2 <- Internal.starting <$> readTVarIO runState
     s2 `shouldBe` 0
 
   it "unit: claimed cleanup exit prefers deferred over honoured kill" do
@@ -1029,61 +1031,100 @@ main = hspec do
     -- Idle pass: everyone in cleanup, nothing to claim. Closing is still
     -- set, so a body-phase fork from here on fails into teardown instead
     -- of being born for the next pass to reap.
-    idleState <- newTVarIO (RunState Map.empty 0 False)
+    idleState <- newTVarIO (Internal.RunState Map.empty 0 False False)
     helper <- forkIO (pure ())
     atomically $ do
-      _ <- registerIntent idleState
-      registerThread idleState self
-      void (enterCleanup idleState self)
-      _ <- registerIntent idleState
-      registerThread idleState helper
-      void (enterCleanup idleState helper)
-    step <- atomically (claimForSweep idleState self)
-    step `shouldBe` SweepIdle
-    closing <$> readTVarIO idleState `shouldReturn` True
+      _ <- Internal.registerIntent idleState
+      Internal.registerThread idleState self
+      void (Internal.enterCleanup idleState self)
+      _ <- Internal.registerIntent idleState
+      Internal.registerThread idleState helper
+      void (Internal.enterCleanup idleState helper)
+    step <- atomically (Internal.claimForSweep idleState self)
+    step `shouldBe` Internal.SweepIdle
+    Internal.closing <$> readTVarIO idleState `shouldReturn` True
     -- Empty registry: nothing to do, flag untouched.
-    emptyState <- newTVarIO (RunState Map.empty 0 False)
-    step2 <- atomically (claimForSweep emptyState self)
-    step2 `shouldBe` SweepEmpty
-    closing <$> readTVarIO emptyState `shouldReturn` False
+    emptyState <- newTVarIO (Internal.RunState Map.empty 0 False False)
+    step2 <- atomically (Internal.claimForSweep emptyState self)
+    step2 `shouldBe` Internal.SweepEmpty
+    Internal.closing <$> readTVarIO emptyState `shouldReturn` False
 
   it "unit: sweep waits for in-flight forks before snapshotting" do
     self <- myThreadId
-    runState <- newTVarIO (RunState Map.empty 0 False)
-    intent <- atomically (registerIntent runState)
-    intent `shouldBe` Starting
+    runState <- newTVarIO (Internal.RunState Map.empty 0 False False)
+    intent <- atomically (Internal.registerIntent runState)
+    intent `shouldBe` Internal.Starting
     -- The intent is never resolved, so the sweep keeps retrying instead of
     -- snapshotting past it.
-    r <- timeout 100000 (atomically (claimForSweep runState self))
+    r <- timeout 100000 (atomically (Internal.claimForSweep runState self))
     r `shouldBe` Nothing
 
   it "unit: sweep claims oldest-first, never itself" do
     self <- myThreadId
-    runState <- newTVarIO (RunState Map.empty 0 False)
+    runState <- newTVarIO (Internal.RunState Map.empty 0 False False)
     older <- forkIO (pure ())
     newer <- forkIO (pure ())
     atomically $ do
-      _ <- registerIntent runState
-      _ <- registerIntent runState
-      registerThread runState older
-      registerThread runState newer
-    step <- atomically (claimForSweep runState self)
-    step `shouldBe` SweepPass [older, newer]
+      _ <- Internal.registerIntent runState
+      _ <- Internal.registerIntent runState
+      Internal.registerThread runState older
+      Internal.registerThread runState newer
+    step <- atomically (Internal.claimForSweep runState self)
+    step `shouldBe` Internal.SweepPass [older, newer]
 
   it "unit: idle sweep waits until the registry changes" do
     self <- myThreadId
-    runState <- newTVarIO (RunState Map.empty 0 False)
+    runState <- newTVarIO (Internal.RunState Map.empty 0 False False)
     atomically $ do
-      _ <- registerIntent runState
-      registerThread runState self
-    snap <- atomically (snapshotRunState runState)
+      _ <- Internal.registerIntent runState
+      Internal.registerThread runState self
+    snap <- atomically (Internal.snapshotRunState runState)
     -- Nothing changed, so the wait keeps blocking.
-    r <- timeout 100000 (atomically (waitForChange runState snap))
+    r <- timeout 100000 (atomically (Internal.waitForChange runState snap))
     r `shouldBe` Nothing
     -- A phase change wakes it: entering cleanup alters the live map.
-    _ <- forkIO (threadDelay 50000 >> atomically (void (enterCleanup runState self)))
-    r2 <- timeout 1000000 (atomically (waitForChange runState snap))
+    _ <- forkIO (threadDelay 50000 >> atomically (void (Internal.enterCleanup runState self)))
+    r2 <- timeout 1000000 (atomically (Internal.waitForChange runState snap))
     r2 `shouldBe` Just ()
+
+  -- Async refusal paths, driven through a fabricated environment so the
+  -- registry is fully controlled and no real run is involved.
+  it "unit: async on a closed run fails loudly" do
+    runState <- newTVarIO (Internal.RunState Map.empty 0 False True)
+    let env = Internal.FxEnv id id (\_ _ _ -> pure ()) runState ()
+        prog = let Internal.Fx m = async (pure () :: Internal.Fx () Void ()) in m
+    res <- try (runExceptT (runReaderT prog env)) :: IO (Either SomeException (Either Void (Future Void ())))
+    case res of
+      Left exc -> case fromException exc of
+        Just (ErrorCall msg) -> msg `shouldBe` "fx: run closed"
+        _ -> expectationFailure ("expected ErrorCall, got " ++ show exc)
+      Right _ -> expectationFailure "expected a loud failure, got a future"
+
+  it "unit: async during teardown throws for bodies, inlines for cleanup" do
+    runState <- newTVarIO (Internal.RunState Map.empty 0 True False)
+    self <- myThreadId
+    let env = Internal.FxEnv id id (\_ _ _ -> pure ()) runState ()
+        runAsync :: Internal.Fx () Void (Future Void res) -> IO (Either SomeException (Either Void (Future Void res)))
+        runAsync act = try (runExceptT (runReaderT (let Internal.Fx m = act in m) env))
+    -- Body-phase fork: fail into teardown.
+    r1 <- runAsync (async (pure () :: Internal.Fx () Void ())) :: IO (Either SomeException (Either Void (Future Void ())))
+    case r1 of
+      Left exc -> case fromException exc of
+        Just ThreadKilled -> pure ()
+        _ -> expectationFailure ("expected ThreadKilled, got " ++ show exc)
+      Right _ -> expectationFailure "expected refusal, got a future"
+    -- Cleanup-phase fork: runs inline and completes.
+    atomically $ do
+      void (Internal.registerIntent runState)
+      Internal.registerThread runState self
+      void (Internal.enterCleanup runState self)
+    r2 <- runAsync (async (pure 42 :: Internal.Fx () Void Int)) :: IO (Either SomeException (Either Void (Future Void Int)))
+    case r2 of
+      Left exc -> expectationFailure ("inline threw: " ++ show exc)
+      Right (Left _) -> expectationFailure "inline failed with a typed error"
+      Right (Right fut) -> do
+        r3 <- runExceptT (runReaderT (let Internal.Fx m = await fut in m) env) :: IO (Either Void Int)
+        r3 `shouldBe` Right (42 :: Int)
 
 data ReviewAsyncException = ReviewAsyncException String
   deriving stock (Show, Typeable)
