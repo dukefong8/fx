@@ -896,13 +896,14 @@ main = hspec do
         body = do
           runTotalIO $ \_ -> myThreadId >>= putMVar workerTidVar
           void $ concurrently $ \lift ->
-            (,) <$> lift (scoping scopeA (pure ())) <*> lift (scoping scopeB (pure ()))
+            (,) <$> lift (scoping scopeA (pure ()))
+              <*> lift (scoping scopeB (runTotalIO $ \_ -> readMVar releaseAStartedVar))
     _ <- forkIO (try @SomeException (runFx body) >>= putMVar resVar)
     workerTid <- takeMVar workerTidVar
     -- The worker's scope release now joins its child future before it runs.
     -- Wait for the child release, send the async while the join is waiting,
     -- then open the child gate so the worker can reach its own release.
-    takeMVar releaseAStartedVar
+    readMVar releaseAStartedVar
     _ <- forkIO (throwTo workerTid (ReviewAsyncException "conc-release"))
     threadDelay 50000
     putMVar gateAVar ()

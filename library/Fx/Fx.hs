@@ -256,9 +256,9 @@ runFxInIO (Fx m) = uninterruptibleMask $ \unmask -> do
       -- Unregister on every death path via one top-level finally, so a
       -- corpse entry can never hang the abandon barrier.
       finally
-        ( do
+        ( mask $ \restore -> do
             finalize <-
-              catch
+              restore $ catch
                 ( do
                     resOrVoid <- runExceptT (runReaderT m fxEnv)
                     return $ case resOrVoid of
@@ -292,9 +292,10 @@ runFxInIO (Fx m) = uninterruptibleMask $ \unmask -> do
                         Nothing -> crash callStack [] (BugFxExceptionReason (Strings.unexpectedException exc))
                 )
 
-            -- The finalize step is a short, non-blocking critical section:
-            -- a kill delivered after the body but before the result or fatal
-            -- is recorded would leave the waiter with neither.
+            -- The outer mask is installed before the body and the body runs
+            -- under 'restore', so user IO stays interruptible. The finalize
+            -- then runs under the mask, closing the window between the body
+            -- returning and the result or fatal being recorded.
             uninterruptibleMask_ finalize
         )
         (unregisterTreeIO runState tid)
