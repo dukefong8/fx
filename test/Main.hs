@@ -1192,6 +1192,42 @@ main = hspec do
     finished <- pollUntil 2000000 (readIORef finishedRef)
     finished `shouldBe` True
 
+  it "Cancel honors an in-flight release" do
+    releaseStartedVar <- newEmptyMVar
+    gateVar <- newEmptyMVar
+    finishedRef <- newIORef False
+    resVar <- newEmptyMVar
+    let scope :: InternalScope.Scope Void ()
+        scope = do
+          _ <- InternalScope.acquire (pure () :: Internal.Fx () Void ())
+          _ <- InternalScope.registerRelease
+            ( (Internal.runTotalIO $ \_ -> do
+                 putMVar releaseStartedVar ()
+                 takeMVar gateVar
+                 writeIORef finishedRef True
+              ) :: Internal.Fx () Void ()
+            )
+          pure ()
+        child :: Internal.Fx () Void ()
+        child = InternalScope.scoping scope (pure ())
+        body :: Internal.Fx () Void ()
+        body = do
+          fut <- async child
+          Internal.runTotalIO $ \_ -> takeMVar releaseStartedVar
+          cancel fut
+          Internal.runTotalIO $ \_ -> putMVar gateVar ()
+          Internal.runTotalIO $ \_ ->
+            pollUntil 2000000 (readIORef finishedRef) >>= \ok ->
+              if ok then pure () else fail "release did not finish"
+    _ <- forkIO (try @SomeException (Internal.runFxInIO body) >>= putMVar resVar)
+    res <- timeout 2000000 (takeMVar resVar)
+    case res of
+      Just (Right ()) -> pure ()
+      Just (Left exc) -> expectationFailure ("run failed: " ++ show exc)
+      Nothing -> expectationFailure "run did not end"
+    finished <- readIORef finishedRef
+    finished `shouldBe` True
+
   it "a kill to a canceler is delivered while its target is uncancellable" do
     -- cancel held uninterruptibleMask_ across the claim and the kill, so a
     -- kill to the canceler was deferred until the target accepted the kill.
@@ -1386,6 +1422,42 @@ main = hspec do
       Right _ -> expectationFailure "run returned instead of throwing"
     finished <- readIORef finishedRef
     finished `shouldBe` True
+
+  it "Fork-storm abandonment runs every started child release" do
+    startedVar <- newTVarIO (0 :: Int)
+    releasedVar <- newTVarIO (0 :: Int)
+    gateVar <- newEmptyMVar
+    resVar <- newEmptyMVar
+    let n = 200 :: Int
+        scope :: InternalScope.Scope Void ()
+        scope = do
+          _ <- InternalScope.acquire (pure () :: Internal.Fx () Void ())
+          _ <- InternalScope.registerRelease
+            ( (Internal.runTotalIO $ \_ -> atomically (modifyTVar' releasedVar (+ 1))) :: Internal.Fx () Void ()
+            )
+          pure ()
+        child :: Internal.Fx () Void ()
+        child =
+          InternalScope.scoping scope $
+            Internal.runTotalIO $ \_ -> do
+              atomically (modifyTVar' startedVar (+ 1))
+              takeMVar gateVar
+        body :: Internal.Fx () Void ()
+        body = do
+          mapM_ (const (async child)) [1 .. n]
+          Internal.runTotalIO $ \_ -> threadDelay 10000000
+    runner <- forkIO (try @SomeException (Internal.runFxInIO body) >>= putMVar resVar)
+    atomically $ do
+      count <- readTVar startedVar
+      check (count >= 10)
+    killThread runner
+    res <- timeout 5000000 (takeMVar resVar)
+    started <- readTVarIO startedVar
+    released <- readTVarIO releasedVar
+    case res of
+      Nothing -> expectationFailure "run did not end"
+      Just _ -> pure ()
+    released `shouldBe` started
 
   it "abandon reaps other victims while one is uncancellable" do
     -- The sweep used to claim all victims and then deliver kills one by one.
