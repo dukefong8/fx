@@ -388,6 +388,45 @@ main = hspec do
       Just (Left exc) -> expectationFailure ("run failed: " ++ show exc)
       Nothing -> expectationFailure "run did not end"
 
+  it "A parent's scope release sees its child futures canceled" do
+    childStartedVar <- newEmptyMVar
+    childStoppedRef <- newIORef False
+    releaseSawStoppedRef <- newIORef False
+    resVar <- newEmptyMVar
+    let childScope :: InternalScope.Scope Void ()
+        childScope = do
+          _ <- InternalScope.acquire (pure () :: Internal.Fx () Void ())
+          _ <- InternalScope.registerRelease
+            ( (Internal.runTotalIO $ \_ -> writeIORef childStoppedRef True) :: Internal.Fx () Void ()
+            )
+          pure ()
+        parentScope :: InternalScope.Scope Void ()
+        parentScope = do
+          _ <- InternalScope.acquire (pure () :: Internal.Fx () Void ())
+          _ <- InternalScope.registerRelease
+            ( (Internal.runTotalIO $ \_ -> readIORef childStoppedRef >>= writeIORef releaseSawStoppedRef) :: Internal.Fx () Void ()
+            )
+          pure ()
+        child :: Internal.Fx () Void ()
+        child =
+          InternalScope.scoping childScope $
+            Internal.runTotalIO $ \_ -> do
+              putMVar childStartedVar ()
+              threadDelay 10000000
+        parent :: Internal.Fx () Void ()
+        parent =
+          InternalScope.scoping parentScope $ do
+            _ <- async child
+            Internal.runTotalIO $ \_ -> takeMVar childStartedVar
+    _ <- forkIO (try @SomeException (Internal.runFxInIO parent) >>= putMVar resVar)
+    res <- timeout 5000000 (takeMVar resVar)
+    case res of
+      Just (Right ()) -> pure ()
+      Just (Left exc) -> expectationFailure ("run failed: " ++ show exc)
+      Nothing -> expectationFailure "run did not end"
+    sawStopped <- readIORef releaseSawStoppedRef
+    sawStopped `shouldBe` True
+
   it "Abandoned run lets an in-flight release finish" do
     startedRef <- newIORef False
     finishedRef <- newIORef False
@@ -860,12 +899,15 @@ main = hspec do
             (,) <$> lift (scoping scopeA (pure ())) <*> lift (scoping scopeB (pure ()))
     _ <- forkIO (try @SomeException (runFx body) >>= putMVar resVar)
     workerTid <- takeMVar workerTidVar
-    takeMVar releaseBStartedVar
+    -- The worker's scope release now joins its child future before it runs.
+    -- Wait for the child release, send the async while the join is waiting,
+    -- then open the child gate so the worker can reach its own release.
     takeMVar releaseAStartedVar
     _ <- forkIO (throwTo workerTid (ReviewAsyncException "conc-release"))
     threadDelay 50000
-    putMVar gateBVar ()
     putMVar gateAVar ()
+    takeMVar releaseBStartedVar
+    putMVar gateBVar ()
     res <- timeout 2000000 (takeMVar resVar)
     case res of
       Nothing -> expectationFailure "run did not end"

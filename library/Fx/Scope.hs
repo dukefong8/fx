@@ -155,15 +155,20 @@ scoping (Scope (Fx acquire)) (Fx fx) =
 -- |
 -- Run an action while the current thread is in its cleanup phase.
 --
--- The depth is only bookkeeping for fork-during-teardown: a release that
--- forks gets its child inlined instead of refused. No kill is absorbed here;
--- cleanup is uninterruptible, so a kill sent while the release runs is
--- delivered after the release completes.
+-- On the first cleanup entry the thread's direct child futures are canceled
+-- and joined before the release runs, so the release cannot close a resource
+-- a child still uses. The depth is bookkeeping for fork-during-teardown: a
+-- release that forks gets its child inlined instead of refused. No kill is
+-- absorbed here; cleanup is uninterruptible, so a kill sent while the release
+-- runs is delivered after the release completes.
 withCleanupPhase :: forall a. (forall b. IO b -> IO b) -> TVar RunState -> IO a -> IO a
 withCleanupPhase _unmask runState action = do
   tid <- myThreadId
-  atomically (enterCleanup runState tid)
-  action `finally` atomically (exitCleanup runState tid)
+  first <- atomically (enterCleanup runState tid)
+  -- Cancel and join direct child futures before the first release runs, so
+  -- the release cannot close a resource that a child still uses.
+  (when first (cancelChildrenAndJoin runState tid) >> action)
+    `finally` atomically (exitCleanup runState tid)
 
 closeEnv :: env -> Fx env err res -> Fx env' err res
 closeEnv env (Fx fx) =

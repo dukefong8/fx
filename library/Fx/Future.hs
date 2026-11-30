@@ -56,11 +56,12 @@ mapImpl fn (Future tid m) = Future tid (fn m)
 -- if you use `await` at some point.
 --
 -- A child future is owned by the parent that forked it. When the parent
--- returns or is canceled, its direct children are marked runtime-owned and
--- canceled; a release already in progress is allowed to finish. A normal
--- run return does the same for every live child. Neither path joins the
--- release. Await the future if you need its result, or if its release must
--- finish before the parent returns.
+-- enters its first scope cleanup, it cancels and joins its direct children
+-- before that release runs, so the release cannot close a resource a child
+-- still uses. A parent without a scope cancels its children after its body
+-- returns without joining. A normal run return cancels every live child
+-- without joining. Await the future if you need its result, or if its
+-- release must finish before the parent returns.
 async :: Fx env err res -> Fx env err' (Future err res)
 async (Fx m) =
   Fx $ ReaderT $ \(FxEnv runIO unmask crash runState env) -> lift $ do
@@ -193,9 +194,13 @@ async (Fx m) =
                 catch
                   ( do
                       res <- runExceptT (runReaderT m (FxEnv unmaskChild unmaskChild childCrash runState env))
-                      return $ do
-                        removeSelf
-                        atomically (putTMVar futureVar (first Just res))
+                      return $
+                        -- Keep the completed result and the registry removal in
+                        -- one uninterruptible step. A kill between them would
+                        -- otherwise turn a completed body into an empty future.
+                        uninterruptibleMask_ do
+                          removeSelf
+                          atomically (putTMVar futureVar (first Just res))
                   )
                   ( \exc -> return $ do
                       phase <- unregisterOwnershipTreeIO runState tid
