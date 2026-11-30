@@ -529,6 +529,7 @@ main = hspec do
     gateVar <- newEmptyMVar
     firstReleasedRef <- newIORef False
     thirdRanRef <- newIORef False
+    bodyRanRef <- newIORef False
     resVar <- newEmptyMVar
     let firstScope :: Scope Void ()
         firstScope = do
@@ -552,7 +553,9 @@ main = hspec do
             )
           pure ()
         body :: Fx () Void ()
-        body = scoping (firstScope >> secondScope >> thirdScope) (pure ())
+        body =
+          scoping (firstScope >> secondScope >> thirdScope) $
+            runTotalIO $ \_ -> writeIORef bodyRanRef True
     runner <- forkIO (try @ReviewAsyncException (runFx body) >>= putMVar resVar)
     takeMVar secondEnteredVar
     throwTo runner (ReviewAsyncException "three-acquire")
@@ -566,6 +569,8 @@ main = hspec do
     released `shouldBe` True
     thirdRan <- readIORef thirdRanRef
     thirdRan `shouldBe` False
+    bodyRan <- readIORef bodyRanRef
+    bodyRan `shouldBe` False
 
   it "Custom async in a future child surfaces with the async reason" do
     -- A non-ThreadKilled asynchronous exception must still fill the future,

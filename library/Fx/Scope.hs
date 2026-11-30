@@ -33,24 +33,28 @@ instance Applicative (Scope err) where
 instance Monad (Scope err) where
   return = pure
   Scope (Fx m1) >>= f =
-    Scope $ Fx $ ReaderT $ \(FxEnv runIO unmask crash live ()) -> ExceptT $ do
-      r1 <- runExceptT (runReaderT m1 (FxEnv runIO unmask crash live ()))
-      case r1 of
-        Left e -> pure (Left e)
-        -- Teardown dispatch is pinned so it does not depend on the ambient mask.
-        Right (env, Fx rel1) -> uninterruptibleMask_ $ do
-          -- A rollback release is runtime cleanup, whatever policy the
-          -- acquisition was dispatched with. Force it uninterruptible.
-          let runRel1 =
-                withCleanupPhase unmask live $
-                  void (runExceptT (runReaderT rel1 (FxEnv uninterruptibleMask_ uninterruptibleMask_ crash live ())))
-          r2 <- (do
-            Scope (Fx m2) <- evaluate (f env)
-            runExceptT (runReaderT m2 (FxEnv runIO unmask crash live ()))
-            ) `onException` runRel1
-          case r2 of
-            Left e2 -> runRel1 >> pure (Left e2)
-            Right (env2, Fx rel2) -> pure (Right (env2, andReleases (Fx rel2) (Fx rel1)))
+    Scope $ Fx $ ReaderT $ \(FxEnv runIO unmask crash live ()) -> ExceptT $
+      -- Mask before running m1, so a kill that arrives as m1 returns cannot
+      -- land between the acquired release and the rollback handler. The
+      -- user acquire leaves still unmask through their runIO policy.
+      mask $ \restore -> do
+        r1 <- restore (runExceptT (runReaderT m1 (FxEnv runIO unmask crash live ())))
+        case r1 of
+          Left e -> pure (Left e)
+          -- Teardown dispatch is pinned so it does not depend on the ambient mask.
+          Right (env, Fx rel1) -> uninterruptibleMask_ $ do
+            -- A rollback release is runtime cleanup, whatever policy the
+            -- acquisition was dispatched with. Force it uninterruptible.
+            let runRel1 =
+                  withCleanupPhase unmask live $
+                    void (runExceptT (runReaderT rel1 (FxEnv uninterruptibleMask_ uninterruptibleMask_ crash live ())))
+            r2 <- (do
+              Scope (Fx m2) <- evaluate (f env)
+              restore (runExceptT (runReaderT m2 (FxEnv runIO unmask crash live ())))
+              ) `onException` runRel1
+            case r2 of
+              Left e2 -> runRel1 >> pure (Left e2)
+              Right (env2, Fx rel2) -> pure (Right (env2, andReleases (Fx rel2) (Fx rel1)))
 
 -- |
 -- Run two releases, attempting the second even if the first fails.
