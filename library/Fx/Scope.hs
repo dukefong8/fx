@@ -58,17 +58,20 @@ instance Monad (Scope err) where
 -- the second still runs, and a throw from the second replaces the first.
 andReleases :: Fx () err () -> Fx () err () -> Fx () err ()
 andReleases (Fx later) (Fx earlier) =
-  Fx $ ReaderT $ \(FxEnv runIO unmask crash live ()) -> ExceptT $
+  Fx $ ReaderT $ \(FxEnv _ _ crash live ()) -> ExceptT $
     uninterruptibleMask_ $ do
+      -- Releases are runtime cleanup: pin both the leaf policy and the
+      -- restore field at every release dispatch site.
+      let releaseEnv = FxEnv uninterruptibleMask_ uninterruptibleMask_ crash live ()
       firstResult <-
-        runExceptT (runReaderT later (FxEnv runIO unmask crash live ()))
-          `onException` void (runExceptT (runReaderT earlier (FxEnv runIO unmask crash live ())))
+        runExceptT (runReaderT later releaseEnv)
+          `onException` void (runExceptT (runReaderT earlier releaseEnv))
       case firstResult of
         Left firstError -> do
-          _ <- runExceptT (runReaderT earlier (FxEnv runIO unmask crash live ()))
+          _ <- runExceptT (runReaderT earlier releaseEnv)
           pure (Left firstError)
         Right () ->
-          runExceptT (runReaderT earlier (FxEnv runIO unmask crash live ()))
+          runExceptT (runReaderT earlier releaseEnv)
 
 instance Bifunctor Scope where
   bimap lf rf (Scope m) = Scope (bimap lf (bimap rf (first lf)) m)
