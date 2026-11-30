@@ -29,6 +29,7 @@ module Fx.Fx
     claimForCancel,
     awaitQuiescence,
     absorbClaim,
+    recheckAbsorb,
 
     -- * Execution
     runFxInIO,
@@ -613,15 +614,22 @@ absorbClaim unmask runState = do
             Nothing -> pure ()
             _ -> retry
     )
-    ( \(exc :: SomeException) ->
-        case fromException exc of
-          Just ThreadKilled -> do
-            delivered <- atomically (claimStateOf runState tid)
-            case delivered of
-              Just Delivered -> pure ()
-              _ -> throwIO exc
-          Nothing -> throwIO exc
-    )
+    (recheckAbsorb runState tid)
+
+-- |
+-- Recheck a swallowed 'ThreadKilled' against the registry. Only a kill
+-- already recorded as delivered may stand in for the swallowed one; a
+-- foreign kill, or any non-'ThreadKilled' exception, is rethrown unchanged.
+-- The match is total: a custom async is just as foreign as a sync throw,
+-- and swallowing the deliverer's own kill would strand the run.
+recheckAbsorb :: TVar RunState -> ThreadId -> SomeException -> IO ()
+recheckAbsorb runState tid exc
+  | Just ThreadKilled <- fromException exc = do
+      delivered <- atomically (claimStateOf runState tid)
+      case delivered of
+        Just Delivered -> pure ()
+        _ -> throwIO exc
+  | otherwise = throwIO exc
 
 -- |
 -- Turn a non-failing IO action into an effect.

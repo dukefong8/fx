@@ -7,7 +7,7 @@ import Fx
 import qualified Fx.Fx as Internal
 import Fx.Future (Future, async, await)
 import Fx.Prelude (runExceptT, runReaderT)
-import Fx.Scope (decideClaimedExit)
+import Fx.Scope (decideClaimedExit, stashDrained)
 import Test.Hspec
 import Prelude hiding (choose, IOError)
 
@@ -1107,6 +1107,89 @@ main = hspec do
     _ <- forkIO (threadDelay 50000 >> atomically (void (Internal.enterCleanup runState self)))
     r2 <- timeout 1000000 (atomically (Internal.waitForChange runState snap))
     r2 `shouldBe` Just ()
+
+  it "unit: absorb recheck only accepts the claimed kill" do
+    self <- myThreadId
+    runState <- newTVarIO (Internal.RunState Map.empty 0 False False)
+    helper <- forkIO (forever (threadDelay 1000000))
+    helper2 <- forkIO (forever (threadDelay 1000000))
+    atomically $ do
+      void (Internal.registerIntent runState)
+      Internal.registerThread runState helper
+      void (Internal.claimForCancel runState helper)
+      void (Internal.registerIntent runState)
+      Internal.registerThread runState helper2
+      void (Internal.claimForCancel runState helper2)
+    let foreignKill = toException ThreadKilled
+        customAsync = toException UserInterrupt
+    -- Claimed but never delivered: the foreign kill is rethrown.
+    r1 <- try (Internal.recheckAbsorb runState helper foreignKill) :: IO (Either SomeException ())
+    case r1 of
+      Left exc -> case fromException exc of
+        Just ThreadKilled -> pure ()
+        _ -> expectationFailure ("expected the foreign kill back, got " ++ show exc)
+      Right _ -> expectationFailure "expected rethrow of unclaimed kill"
+    -- Delivered: the claimed kill stands in for the swallowed one.
+    Internal.deliverClaim runState helper
+    r2 <- try (Internal.recheckAbsorb runState helper foreignKill) :: IO (Either SomeException ())
+    case r2 of
+      Right _ -> pure ()
+      Left exc -> expectationFailure ("expected absorb, got " ++ show exc)
+    -- A custom async is never mistaken for the claimed kill.
+    r3 <- try (Internal.recheckAbsorb runState self customAsync) :: IO (Either SomeException ())
+    case r3 of
+      Left exc -> case fromException exc of
+        Just UserInterrupt -> pure ()
+        _ -> expectationFailure ("expected the custom async, got " ++ show exc)
+      Right _ -> expectationFailure "expected rethrow of custom async"
+    killThread helper2
+
+  it "unit: drained kills are skipped, other exceptions stashed first-wins" do
+    let customA = toException UserInterrupt
+        customB = toException (ErrorCall "second")
+        checkSkipped r = case r of
+          Nothing -> pure ()
+          Just exc -> expectationFailure ("expected skip, got " ++ show exc)
+        checkUserInterrupt r = case r of
+          Just exc -> case fromException exc of
+            Just UserInterrupt -> pure ()
+            _ -> expectationFailure ("expected UserInterrupt, got " ++ show exc)
+          Nothing -> expectationFailure "expected a stashed exception"
+        checkSecond r = case r of
+          Just exc -> case fromException exc of
+            Just (ErrorCall msg) -> msg `shouldBe` "second"
+            _ -> expectationFailure ("expected ErrorCall, got " ++ show exc)
+          Nothing -> expectationFailure "expected a stashed exception"
+    -- A queued ThreadKilled was already accounted for: skipped.
+    checkSkipped (stashDrained Nothing (toException ThreadKilled))
+    -- Skipping never drops an existing stash.
+    checkUserInterrupt (stashDrained (Just customA) (toException ThreadKilled))
+    -- Anything else is kept, first one wins.
+    checkUserInterrupt (stashDrained Nothing customA)
+    checkUserInterrupt (stashDrained (Just customA) customB)
+    checkSecond (stashDrained Nothing customB)
+
+  it "unit: deliverClaim marks delivery exactly once, never inserts" do
+    runState <- newTVarIO (Internal.RunState Map.empty 0 False False)
+    helper <- forkIO (forever (threadDelay 1000000))
+    atomically $ do
+      void (Internal.registerIntent runState)
+      Internal.registerThread runState helper
+    action <- atomically (Internal.claimForCancel runState helper)
+    action `shouldBe` Internal.CancelNow
+    Internal.deliverClaim runState helper
+    st1 <- atomically (Internal.claimStateOf runState helper)
+    st1 `shouldBe` Just Internal.Delivered
+    -- Unknown target: kill is a no-op and nothing is recorded.
+    dead <- forkIO (pure ())
+    threadDelay 100000
+    Internal.deliverClaim runState dead
+    st2 <- atomically (Internal.claimStateOf runState dead)
+    st2 `shouldBe` Nothing
+    -- Re-delivery is idempotent.
+    Internal.deliverClaim runState helper
+    st3 <- atomically (Internal.claimStateOf runState helper)
+    st3 `shouldBe` Just Internal.Delivered
 
   -- Async refusal paths, driven through a fabricated environment so the
   -- registry is fully controlled and no real run is involved.

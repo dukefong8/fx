@@ -10,6 +10,8 @@ module Fx.Scope
 
     -- * Cleanup exit decision (unit-tested; see 'withCleanupPhase')
     decideClaimedExit,
+    -- * Drained exception classification (unit-tested; see 'drainPending')
+    stashDrained,
   )
 where
 
@@ -205,6 +207,16 @@ absorbClaimDeferring unmask runState deferred = do
     Left exc -> absorbClaimDeferring unmask runState (deferred <|> Just exc)
 
 -- |
+-- Stash a drained exception for rethrow after the release: a queued
+-- 'ThreadKilled' was already accounted for, so it is skipped, while any
+-- other exception is kept, first one wins. Total over all exception
+-- types: a custom async is just as foreign as a sync throw.
+stashDrained :: Maybe SomeException -> SomeException -> Maybe SomeException
+stashDrained deferred exc
+  | Just ThreadKilled <- fromException exc = deferred
+  | otherwise = deferred <|> Just exc
+
+-- |
 -- Deliver and defer asynchronous exceptions that are already queued behind
 -- the claimed kill.
 --
@@ -215,10 +227,7 @@ drainPending unmask deferred = do
   outcome <- try (unmask allowInterrupt) :: IO (Either SomeException ())
   case outcome of
     Right () -> pure deferred
-    Left exc ->
-      case fromException exc of
-        Just ThreadKilled -> drainPending unmask deferred
-        Nothing -> drainPending unmask (deferred <|> Just exc)
+    Left exc -> drainPending unmask (stashDrained deferred exc)
 
 closeEnv :: env -> Fx env err res -> Fx env' err res
 closeEnv env (Fx fx) =
