@@ -876,6 +876,27 @@ main = hspec do
     finished <- pollUntil 2000000 (readIORef finishedRef)
     finished `shouldBe` True
 
+  it "runFx entered under an outer mask still kills pure looping children" do
+    -- Worker and child masks reset to fully unmasked after the ready gate,
+    -- independent of the caller's masking state. A pure allocating loop is
+    -- therefore killable on allocation safe-points even when the run itself
+    -- was entered masked. (Truly allocation-free loops remain unkillable by
+    -- GHC design; the loop below allocates.)
+    resVar <- newEmptyMVar
+    let loop :: Fx () Void ()
+        loop = let go !n = go (n + (1 :: Integer)) in go 0
+        body :: Fx () Void ()
+        body = void $ bindM2 (\_ _ -> pure ()) loop (runTotalIO (\_ -> threadDelay 10000000))
+        runMasked = mask_ ((try (runFx body) :: IO (Either SomeException ())) >>= putMVar resVar)
+    runner <- forkIO runMasked
+    threadDelay 100000
+    killThread runner
+    res <- timeout 5000000 (takeMVar resVar)
+    case res of
+      Nothing -> expectationFailure "run hung: masked entry left the child unkillable"
+      Just (Left (_ :: SomeException)) -> return ()
+      Just (Right _) -> expectationFailure "run returned instead of throwing"
+
   it "A thread that leaves cleanup during the sweep is killed and releases its outer resource" do
     -- The sweep re-scans while new threads become claimable, so a child that
     -- exits cleanup mid-sweep is caught in a later pass and its outer release

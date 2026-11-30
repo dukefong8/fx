@@ -254,16 +254,19 @@ runFxInIO (Fx m) = uninterruptibleMask $ \unmask -> do
   runState <- newTVarIO (RunState Map.empty 0 False False)
   workerReady <- newEmptyMVar
 
-  workerTid <- forkIO $ do
+  workerTid <- forkIOWithUnmask $ \unmaskChild -> do
     takeMVar workerReady
     -- Reset the inherited uninterruptible mask after the ready gate, so a
     -- kill can reach the worker's body: post-registration, so no new race
     -- with the sweep, and startup stays kill-safe. A plain mask would not
-    -- override the outer uninterruptible state, so restore the ambient.
-    unmask do
+    -- override the outer uninterruptible state, and restoring the ambient
+    -- would inherit the caller's masking: the with-unmask fork runs the
+    -- worker fully unmasked instead, independent of the caller.
+    unmaskChild do
       tid <- myThreadId
+      labelThread tid "fx-worker"
       let crash stack tids reason = atomically (writeTQueue fatalErrChan (FxException (tid : tids) reason stack))
-          fxEnv = FxEnv unmask unmask crash runState ()
+          fxEnv = FxEnv unmaskChild unmaskChild crash runState ()
       -- Unregister on every death path via one top-level finally, so a
       -- corpse entry can never hang the abandon barrier.
       finally

@@ -138,14 +138,17 @@ async (Fx m) =
               pure (Future Nothing (Compose (readTMVar futureVar)))
             else throwIO ThreadKilled
         Starting -> do
-          tid <- (forkIO $ handle handler do
+          tid <- (forkIOWithUnmask $ \unmaskChild -> handle handler do
             takeMVar childReady
             -- Reset the inherited uninterruptible mask after the ready gate, so
             -- a kill can reach the child: post-registration, so no new race with
             -- the sweep, and startup stays kill-safe. A plain mask would not
-            -- override the outer uninterruptible state, so restore the ambient.
-            unmask do
+            -- override the outer uninterruptible state, and restoring the
+            -- ambient would inherit the forker's masking: the with-unmask fork
+            -- runs the child fully unmasked instead.
+            unmaskChild do
               tid <- myThreadId
+              labelThread tid "fx-child"
 
               let childCrash stack tids dls = crash stack (tid : tids) dls
                   removeSelf = atomically (unregister runState tid)
@@ -181,7 +184,7 @@ async (Fx m) =
               join $
                 catch
                   ( do
-                      res <- runExceptT (runReaderT m (FxEnv runIO unmask childCrash runState env))
+                      res <- runExceptT (runReaderT m (FxEnv unmaskChild unmaskChild childCrash runState env))
                       return $ do
                         removeSelf
                         atomically (putTMVar futureVar (first Just res))
