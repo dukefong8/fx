@@ -371,7 +371,7 @@ abandonRun runState = uninterruptibleMask_ do
         case targets of
           Nothing -> pure ()
           Just victims -> do
-            mapM_ (forkDeliver "fx-sweep-deliver" runState) victims
+            for_ victims (forkDeliver "fx-sweep-deliver" runState)
             atomically (waitForChange runState snap)
             loop
   loop
@@ -386,7 +386,7 @@ cancelChildren runState = uninterruptibleMask_ do
   targets <- atomically (claimForSweep runState self)
   case targets of
     Nothing -> pure ()
-    Just victims -> mapM_ (forkDeliver "fx-cancel-child" runState) victims
+    Just victims -> for_ victims (forkDeliver "fx-cancel-child" runState)
 
 -- |
 -- Announce a fork before forking, so a concurrent sweep waits for the
@@ -482,7 +482,7 @@ unregisterOwnershipTree runState tid = do
 unregisterTreeIO :: TVar RunState -> ThreadId -> IO ()
 unregisterTreeIO runState tid = uninterruptibleMask_ do
   children <- atomically (unregisterTree runState tid)
-  mapM_ (forkDeliver "fx-parent-cancel" runState) children
+  for_ children (forkDeliver "fx-parent-cancel" runState)
 
 -- |
 -- Remove a thread, report ownership, and cancel its direct children without
@@ -490,7 +490,7 @@ unregisterTreeIO runState tid = uninterruptibleMask_ do
 unregisterOwnershipTreeIO :: TVar RunState -> ThreadId -> IO (Maybe Bool)
 unregisterOwnershipTreeIO runState tid = uninterruptibleMask_ do
   (ownership, children) <- atomically (unregisterOwnershipTree runState tid)
-  mapM_ (forkDeliver "fx-parent-cancel" runState) children
+  for_ children (forkDeliver "fx-parent-cancel" runState)
   pure ownership
 
 -- |
@@ -506,7 +506,7 @@ cancelChildrenAndJoin runState tid = uninterruptibleMask_ do
         live' = markChildrenOwned unowned (live rs)
     writeTVar runState rs {live = live'}
     pure unowned
-  mapM_ (forkDeliver "fx-parent-cancel" runState) victims
+  for_ victims (forkDeliver "fx-parent-cancel" runState)
   atomically $ do
     rs <- readTVar runState
     unless (Set.null (childrenOf tid rs)) retry

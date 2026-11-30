@@ -119,7 +119,7 @@ async (Fx m) =
               -- This runs inside a release: do not unmask. A pending
               -- runtime-owned kill would otherwise fire here and abort the
               -- rest of the release.
-              id do
+              do
                 let inlineCrash stack tids dls = crash stack (self : tids) dls
                     postInline exc = case fromException exc of
                       Just (asyncExc :: SomeAsyncException) ->

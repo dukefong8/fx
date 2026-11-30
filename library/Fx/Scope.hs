@@ -179,4 +179,6 @@ closeEnv env (Fx fx) =
           runExceptT (runReaderT fx (FxEnv runIO unmask crash live env))
 
 instance RunsFx () err (Scope err) where
-  runFx fx = Scope (fmap (\env -> (env, pure ())) fx)
+  runFx fx = Scope do
+    res <- fx
+    pure (res, pure ())
