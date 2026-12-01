@@ -3,6 +3,7 @@ module Main where
 import Control.Monad (forever)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Parallel (bindM2)
+import Data.List (isInfixOf)
 import Fx
 import qualified Fx.Fx as Internal
 import Fx.Future (Future, async, await, cancel)
@@ -424,6 +425,230 @@ main = hspec do
       Nothing -> expectationFailure "run did not end"
     sawStopped <- readIORef releaseSawStoppedRef
     sawStopped `shouldBe` True
+
+  it "An unawaited child's release chain runs in LIFO order after the run returns" do
+    releaseStartedVar <- newEmptyMVar
+    gateVar <- newEmptyMVar
+    orderRef <- newIORef ([] :: [String])
+    resVar <- newEmptyMVar
+    let innerScope :: InternalScope.Scope Void ()
+        innerScope = do
+          _ <- InternalScope.acquire (pure () :: Internal.Fx () Void ())
+          _ <- InternalScope.registerRelease
+            ( (Internal.runTotalIO $ \_ -> do
+                 modifyIORef' orderRef (++ ["inner-start"])
+                 putMVar releaseStartedVar ()
+                 takeMVar gateVar
+                 modifyIORef' orderRef (++ ["inner-end"])
+              ) :: Internal.Fx () Void ()
+            )
+          pure ()
+        outerScope :: InternalScope.Scope Void ()
+        outerScope = do
+          _ <- InternalScope.acquire (pure () :: Internal.Fx () Void ())
+          _ <- InternalScope.registerRelease
+            ( (Internal.runTotalIO $ \_ -> modifyIORef' orderRef (++ ["outer"])) :: Internal.Fx () Void ()
+            )
+          pure ()
+        child :: Internal.Fx () Void ()
+        child = InternalScope.scoping (outerScope >> innerScope) (pure ())
+        body :: Internal.Fx () Void ()
+        body = do
+          _ <- async child
+          Internal.runTotalIO $ \_ -> takeMVar releaseStartedVar
+    _ <- forkIO (try @SomeException (Internal.runFxInIO body) >>= putMVar resVar)
+    res <- timeout 2000000 (takeMVar resVar)
+    case res of
+      Just (Right ()) -> pure ()
+      Just (Left exc) -> expectationFailure ("run failed: " ++ show exc)
+      Nothing -> expectationFailure "run did not end before the release gate"
+    earlyOrder <- readIORef orderRef
+    earlyOrder `shouldBe` ["inner-start"]
+    putMVar gateVar ()
+    finished <- pollUntil 2000000 ((== ["inner-start", "inner-end", "outer"]) <$> readIORef orderRef)
+    finished `shouldBe` True
+
+  it "A parent future without a scope cancels its child's release chain without joining" do
+    releaseStartedVar <- newEmptyMVar
+    gateVar <- newEmptyMVar
+    parentReturnedVar <- newEmptyMVar
+    orderRef <- newIORef ([] :: [String])
+    resVar <- newEmptyMVar
+    let innerScope :: InternalScope.Scope Void ()
+        innerScope = do
+          _ <- InternalScope.acquire (pure () :: Internal.Fx () Void ())
+          _ <- InternalScope.registerRelease
+            ( (Internal.runTotalIO $ \_ -> do
+                 modifyIORef' orderRef (++ ["inner-start"])
+                 putMVar releaseStartedVar ()
+                 takeMVar gateVar
+                 modifyIORef' orderRef (++ ["inner-end"])
+              ) :: Internal.Fx () Void ()
+            )
+          pure ()
+        outerScope :: InternalScope.Scope Void ()
+        outerScope = do
+          _ <- InternalScope.acquire (pure () :: Internal.Fx () Void ())
+          _ <- InternalScope.registerRelease
+            ( (Internal.runTotalIO $ \_ -> modifyIORef' orderRef (++ ["outer"])) :: Internal.Fx () Void ()
+            )
+          pure ()
+        grandchild :: Internal.Fx () Void ()
+        grandchild = InternalScope.scoping (outerScope >> innerScope) (pure ())
+        parent :: Internal.Fx () Void ()
+        parent = do
+          _ <- async grandchild
+          Internal.runTotalIO $ \_ -> takeMVar releaseStartedVar
+        body :: Internal.Fx () Void ()
+        body = do
+          fut <- async parent
+          await fut
+          Internal.runTotalIO $ \_ -> putMVar parentReturnedVar ()
+    _ <- forkIO (try @SomeException (Internal.runFxInIO body) >>= putMVar resVar)
+    takeMVar parentReturnedVar
+    earlyOrder <- readIORef orderRef
+    earlyOrder `shouldBe` ["inner-start"]
+    putMVar gateVar ()
+    finished <- pollUntil 2000000 ((== ["inner-start", "inner-end", "outer"]) <$> readIORef orderRef)
+    finished `shouldBe` True
+    res <- timeout 2000000 (takeMVar resVar)
+    case res of
+      Just (Right ()) -> pure ()
+      Just (Left exc) -> expectationFailure ("run failed: " ++ show exc)
+      Nothing -> expectationFailure "run did not end"
+
+  it "Awaiting a child future waits for its release chain" do
+    releaseStartedVar <- newEmptyMVar
+    gateVar <- newEmptyMVar
+    awaitReturnedVar <- newEmptyMVar
+    orderRef <- newIORef ([] :: [String])
+    resVar <- newEmptyMVar
+    let innerScope :: InternalScope.Scope Void ()
+        innerScope = do
+          _ <- InternalScope.acquire (pure () :: Internal.Fx () Void ())
+          _ <- InternalScope.registerRelease
+            ( (Internal.runTotalIO $ \_ -> do
+                 modifyIORef' orderRef (++ ["inner-start"])
+                 putMVar releaseStartedVar ()
+                 takeMVar gateVar
+                 modifyIORef' orderRef (++ ["inner-end"])
+              ) :: Internal.Fx () Void ()
+            )
+          pure ()
+        outerScope :: InternalScope.Scope Void ()
+        outerScope = do
+          _ <- InternalScope.acquire (pure () :: Internal.Fx () Void ())
+          _ <- InternalScope.registerRelease
+            ( (Internal.runTotalIO $ \_ -> modifyIORef' orderRef (++ ["outer"])) :: Internal.Fx () Void ()
+            )
+          pure ()
+        child :: Internal.Fx () Void ()
+        child = InternalScope.scoping (outerScope >> innerScope) (pure ())
+        body :: Internal.Fx () Void ()
+        body = do
+          fut <- async child
+          await fut
+          Internal.runTotalIO $ \_ -> putMVar awaitReturnedVar ()
+    _ <- forkIO (try @SomeException (Internal.runFxInIO body) >>= putMVar resVar)
+    takeMVar releaseStartedVar
+    blocked <- timeout 50000 (readMVar awaitReturnedVar)
+    blocked `shouldBe` Nothing
+    putMVar gateVar ()
+    finished <- pollUntil 2000000 ((== ["inner-start", "inner-end", "outer"]) <$> readIORef orderRef)
+    finished `shouldBe` True
+    returned <- timeout 2000000 (readMVar awaitReturnedVar)
+    returned `shouldBe` Just ()
+    res <- timeout 2000000 (takeMVar resVar)
+    case res of
+      Just (Right ()) -> pure ()
+      Just (Left exc) -> expectationFailure ("run failed: " ++ show exc)
+      Nothing -> expectationFailure "run did not end"
+
+  it "A canceled child's interruptible release chain continues with the earlier release" do
+    releaseStartedVar <- newEmptyMVar
+    gateVar <- newEmptyMVar
+    orderRef <- newIORef ([] :: [String])
+    resVar <- newEmptyMVar
+    let scope :: InternalScope.Scope Void ()
+        scope = do
+          _ <- InternalScope.acquire (pure () :: Internal.Fx () Void ())
+          _ <- InternalScope.registerRelease
+            ( (Internal.runTotalIO $ \_ -> modifyIORef' orderRef (++ ["outer"])) :: Internal.Fx () Void ()
+            )
+          _ <- InternalScope.registerRelease
+            ( InternalScope.interruptibleRelease
+                ( (Internal.runTotalIO $ \_ -> do
+                     modifyIORef' orderRef (++ ["inner-start"])
+                     putMVar releaseStartedVar ()
+                     takeMVar gateVar
+                     modifyIORef' orderRef (++ ["inner-end"])
+                  ) :: Internal.Fx () Void ()
+                )
+            )
+          pure ()
+        child :: Internal.Fx () Void ()
+        child = InternalScope.scoping scope (pure ())
+        body :: Internal.Fx () Void ()
+        body = do
+          _ <- async child
+          Internal.runTotalIO $ \_ -> takeMVar releaseStartedVar
+    _ <- forkIO (try @SomeException (Internal.runFxInIO body) >>= putMVar resVar)
+    res <- timeout 2000000 (takeMVar resVar)
+    case res of
+      Just (Right ()) -> pure ()
+      Just (Left exc) -> expectationFailure ("run failed: " ++ show exc)
+      Nothing -> expectationFailure "run did not end"
+    finished <- pollUntil 2000000 ((elem "outer") <$> readIORef orderRef)
+    putMVar gateVar ()
+    finished `shouldBe` True
+    finalOrder <- readIORef orderRef
+    finalOrder `shouldBe` ["inner-start", "outer"]
+
+  it "A canceled future's interruptible release does not cancel its earlier release" do
+    innerStartedVar <- newEmptyMVar
+    innerGateVar <- newEmptyMVar
+    outerReleasedRef <- newIORef False
+    innerFinishedRef <- newIORef False
+    resVar <- newEmptyMVar
+    let scope :: InternalScope.Scope Void ()
+        scope = do
+          _ <- InternalScope.acquire (pure () :: Internal.Fx () Void ())
+          _ <- InternalScope.registerRelease
+            ( (Internal.runTotalIO $ \_ -> writeIORef outerReleasedRef True) :: Internal.Fx () Void ()
+            )
+          _ <- InternalScope.registerRelease
+            ( InternalScope.interruptibleRelease
+                ( (Internal.runTotalIO $ \_ -> do
+                     putMVar innerStartedVar ()
+                     takeMVar innerGateVar
+                     writeIORef innerFinishedRef True
+                  ) :: Internal.Fx () Void ()
+                )
+            )
+          pure ()
+        child :: Internal.Fx () Void ()
+        child = InternalScope.scoping scope (pure ())
+        body :: Internal.Fx () Void ()
+        body = do
+          fut <- async child
+          Internal.runTotalIO $ \_ -> takeMVar innerStartedVar
+          cancel fut
+          await fut
+    _ <- forkIO (try @SomeException (Internal.runFxInIO body) >>= putMVar resVar)
+    res <- timeout 2000000 (takeMVar resVar)
+    case res of
+      Nothing -> expectationFailure "run did not end"
+      Just (Left exc) ->
+        case fromException exc :: Maybe Internal.FxException of
+          Just (Internal.FxException _ (Internal.BugFxExceptionReason msg) _) ->
+            msg `shouldSatisfy` isInfixOf "Waiting for a future that crashed"
+          Just other -> expectationFailure ("unexpected failure: " ++ show other)
+          Nothing -> expectationFailure ("not an FxException: " ++ show exc)
+      Just (Right ()) -> expectationFailure "awaiting a canceled future returned normally"
+    outerReleased <- readIORef outerReleasedRef
+    outerReleased `shouldBe` True
+    innerFinished <- readIORef innerFinishedRef
+    innerFinished `shouldBe` False
 
   it "Abandoned run lets an in-flight release finish" do
     startedRef <- newIORef False
