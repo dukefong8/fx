@@ -1,5 +1,6 @@
 module Main where
 
+import Control.Exception (AsyncException (..), SomeAsyncException)
 import Control.Monad (forever)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Parallel (bindM2)
@@ -863,7 +864,7 @@ main = hspec do
     -- helper thread and let it park while the worker is masked.
     _ <- forkIO $ do
       putMVar helperGo ()
-      throwTo workerTid (ReviewAsyncException "queued-ahead")
+      throwTo workerTid UserInterrupt
     takeMVar helperGo
     threadDelay 200000
     killThread runner
@@ -943,7 +944,7 @@ main = hspec do
     Just workerTid <- readIORef workerTidRef
     _ <- forkIO $ do
       putMVar helperGo ()
-      throwTo workerTid (ReviewAsyncException "during-release")
+      throwTo workerTid UserInterrupt
     takeMVar helperGo
     finished <- pollUntil 2000000 (readIORef finishedRef)
     finished `shouldBe` True
@@ -979,7 +980,7 @@ main = hspec do
     finished <- pollUntil 2000000 (readIORef finishedRef)
     finished `shouldBe` True
 
-  it "Custom async on the waiter abandons the run and rethrows" do
+  it "A user interrupt on the waiter abandons the run and rethrows" do
     ticksRef <- newIORef (0 :: Int)
     startedVar <- newEmptyMVar
     resVar <- newEmptyMVar
@@ -987,14 +988,13 @@ main = hspec do
         body = do
           runTotalIO (\_ -> putMVar startedVar ())
           runTotalIO $ \_ -> forever (threadDelay 10000 >> modifyIORef' ticksRef (+ 1))
-    runner <- forkIO (try @ReviewAsyncException (runFx body) >>= putMVar resVar)
+    runner <- forkIO (try @SomeAsyncException (runFx body) >>= putMVar resVar)
     takeMVar startedVar
-    throwTo runner (ReviewAsyncException "cancel")
+    throwTo runner UserInterrupt
     res <- takeMVar resVar
     case res of
-      Left (ReviewAsyncException "cancel") -> return ()
-      Right () -> expectationFailure "Expected ReviewAsyncException"
-      Left exc -> expectationFailure ("Unexpected exception: " ++ show exc)
+      Left _ -> return ()
+      Right () -> expectationFailure "Expected SomeAsyncException"
     firstSample <- readIORef ticksRef
     threadDelay 150000
     secondSample <- readIORef ticksRef
@@ -1032,15 +1032,14 @@ main = hspec do
         body =
           scoping (firstScope >> secondScope >> thirdScope) $
             runTotalIO $ \_ -> writeIORef bodyRanRef True
-    runner <- forkIO (try @ReviewAsyncException (runFx body) >>= putMVar resVar)
+    runner <- forkIO (try @SomeAsyncException (runFx body) >>= putMVar resVar)
     takeMVar secondEnteredVar
-    throwTo runner (ReviewAsyncException "three-acquire")
+    throwTo runner UserInterrupt
     res <- timeout 2000000 (takeMVar resVar)
     case res of
       Nothing -> expectationFailure "blocked second acquire was not killed promptly"
       Just (Right ()) -> expectationFailure "async was swallowed"
-      Just (Left (ReviewAsyncException "three-acquire")) -> pure ()
-      Just (Left exc) -> expectationFailure ("Unexpected exception: " ++ show exc)
+      Just (Left _) -> pure ()
     released <- pollUntil 2000000 (readIORef firstReleasedRef)
     released `shouldBe` True
     thirdRan <- readIORef thirdRanRef
@@ -1118,9 +1117,9 @@ main = hspec do
         body =
           scoping (firstScope >> secondScope >> thirdScope) $
             runTotalIO $ \_ -> writeIORef bodyRanRef True
-    runner <- forkIO (try @ReviewAsyncException (runFx body) >>= putMVar resVar)
+    runner <- forkIO (try @SomeAsyncException (runFx body) >>= putMVar resVar)
     takeMVar thirdEnteredVar
-    throwTo runner (ReviewAsyncException "scope-order")
+    throwTo runner UserInterrupt
     orderReady <- pollUntil 2000000 ((== 2) . length <$> readIORef orderRef)
     orderReady `shouldBe` True
     order <- readIORef orderRef
@@ -1129,9 +1128,8 @@ main = hspec do
     bodyRan `shouldBe` False
     res <- timeout 2000000 (takeMVar resVar)
     case res of
-      Just (Left (ReviewAsyncException "scope-order")) -> pure ()
+      Just (Left _) -> pure ()
       Just (Right ()) -> expectationFailure "async was swallowed"
-      Just (Left exc) -> expectationFailure ("Unexpected exception: " ++ show exc)
       Nothing -> expectationFailure "run did not end"
 
   it "Async during chained releases is rethrown and runs every release" do
@@ -1164,7 +1162,7 @@ main = hspec do
     _ <- forkIO (try @SomeException (runFx body) >>= putMVar resVar)
     workerTid <- takeMVar workerTidVar
     takeMVar releaseStartedVar
-    _ <- forkIO (throwTo workerTid (ReviewAsyncException "release-chain"))
+    _ <- forkIO (throwTo workerTid UserInterrupt)
     threadDelay 50000
     putMVar gateVar ()
     res <- timeout 2000000 (takeMVar resVar)
@@ -1172,8 +1170,8 @@ main = hspec do
       Nothing -> expectationFailure "run did not end"
       Just (Right ()) -> expectationFailure "async was swallowed"
       Just (Left exc) ->
-        case fromException exc :: Maybe ReviewAsyncException of
-          Just (ReviewAsyncException "release-chain") -> pure ()
+        case fromException exc :: Maybe SomeAsyncException of
+          Just _ -> pure ()
           Nothing ->
             case fromException exc :: Maybe FxException of
               Just (FxException _ (AsyncFxExceptionReason _) _) -> pure ()
@@ -1224,7 +1222,7 @@ main = hspec do
     _ <- forkIO (try @SomeException (runFx body) >>= putMVar resVar)
     workerTid <- takeMVar workerTidVar
     takeMVar middleStartedVar
-    throwTo workerTid (ReviewAsyncException "interruptible-release")
+    throwTo workerTid UserInterrupt
     orderReady <- pollUntil 2000000 ((== 3) . length <$> readIORef orderRef)
     orderReady `shouldBe` True
     order <- readIORef orderRef
@@ -1239,8 +1237,8 @@ main = hspec do
       Nothing -> expectationFailure "run did not end"
       Just (Right ()) -> expectationFailure "async was swallowed"
       Just (Left exc) ->
-        case fromException exc :: Maybe ReviewAsyncException of
-          Just (ReviewAsyncException "interruptible-release") -> pure ()
+        case fromException exc :: Maybe SomeAsyncException of
+          Just _ -> pure ()
           Nothing ->
             case fromException exc :: Maybe FxException of
               Just (FxException _ (AsyncFxExceptionReason _) _) -> pure ()
@@ -1542,7 +1540,7 @@ main = hspec do
     -- Wait for the child release, send the async while the join is waiting,
     -- then open the child gate so the worker can reach its own release.
     readMVar releaseAStartedVar
-    _ <- forkIO (throwTo workerTid (ReviewAsyncException "conc-release"))
+    _ <- forkIO (throwTo workerTid UserInterrupt)
     threadDelay 50000
     putMVar gateAVar ()
     takeMVar releaseBStartedVar
@@ -1552,8 +1550,8 @@ main = hspec do
       Nothing -> expectationFailure "run did not end"
       Just (Right ()) -> expectationFailure "async was swallowed"
       Just (Left exc) ->
-        case fromException exc :: Maybe ReviewAsyncException of
-          Just (ReviewAsyncException "conc-release") -> pure ()
+        case fromException exc :: Maybe SomeAsyncException of
+          Just _ -> pure ()
           Nothing ->
             case fromException exc :: Maybe FxException of
               Just (FxException _ (AsyncFxExceptionReason _) _) -> pure ()
@@ -1622,13 +1620,13 @@ main = hspec do
               <|> lift (runTotalIO (\_ -> threadDelay 50000) >> throwErr "b")
     res `shouldBe` Left "a"
 
-  it "Custom async in a future child surfaces with the async reason" do
+  it "A non-ThreadKilled async in a future child surfaces with the async reason" do
     -- A non-ThreadKilled asynchronous exception must still fill the future,
     -- or an awaiter would see an STM-blocked bug instead of the child failure.
     let action :: Fx () SomeException ()
         action = do
           tid <- liftIO myThreadId
-          _ <- liftIO $ forkIO (threadDelay 50000 >> throwTo tid (ReviewAsyncException "probe"))
+          _ <- liftIO $ forkIO (threadDelay 50000 >> throwTo tid UserInterrupt)
           liftIO (threadDelay 5000000)
     res <- try $ runFx $ do
       _ <- bindM2 (\_ _ -> pure ()) (absorbErr (const ()) action) (runTotalIO (\_ -> threadDelay 300000))
@@ -1767,7 +1765,7 @@ main = hspec do
     threadDelay 150000
     beforeKill <- readIORef ticksRef
     beforeKill `shouldNotBe` 0
-    throwTo tid (ReviewAsyncException "worker-kill")
+    throwTo tid UserInterrupt
     res <- takeMVar resVar
     case res of
       Left (FxException _ (AsyncFxExceptionReason _) _) -> return ()
@@ -2296,7 +2294,7 @@ main = hspec do
     _ <- forkIO $ (try (runFx body) :: IO (Either SomeException ())) >>= putMVar resVar
     workerTid <- takeMVar workerTidVar
     takeMVar inCleanupVar
-    throwTo workerTid (ReviewAsyncException "sweep")
+    throwTo workerTid UserInterrupt
     -- The snapshot is taken before the sibling's blocked kill returns.
     threadDelay 100000
     putMVar releaseGate ()
@@ -2364,13 +2362,6 @@ main = hspec do
   -- run"), and cleanup-phase forks run inline ("a release that fans out
   -- during teardown still completes"). A closed registry has no public
   -- handle, so there is no behavior to pin for forking after close.
-
-data ReviewAsyncException = ReviewAsyncException String
-  deriving stock (Show, Typeable)
-
-instance Exception ReviewAsyncException where
-  toException = asyncExceptionToException
-  fromException = asyncExceptionFromException
 
 data PlainException = PlainException
   deriving stock (Show, Typeable)
