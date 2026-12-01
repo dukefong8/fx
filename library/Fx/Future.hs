@@ -246,24 +246,19 @@ async (Fx m) =
 await :: Future err res -> Fx env err res
 await (Future _ m) =
   Fx $ ReaderT $ \(FxEnv runIO _ crash _ _) ->
-    ExceptT $
-      join $
-        catch
-          ( do
-              futureStatus <- runIO (atomically (getCompose m))
-              return $ case futureStatus of
-                Right res -> return (Right res)
-                Left (FutureFailed err) -> return (Left err)
-                Left (FutureCancelled asyncExc) -> throwIO asyncExc
-                Left (FutureCrashed exc) -> throwIO exc
-          )
-          ( \(exc :: SomeException) ->
-              case fromException exc of
-                Just (asyncExc :: SomeAsyncException) -> throwIO asyncExc
-                Nothing -> return $ do
-                  crash callStack [] (BugFxExceptionReason (Strings.failedWaitingForResult exc))
-                  fail "Thread crashed with uncaught exception waiting for result."
-          )
+    ExceptT $ do
+      futureStatus <-
+        catch (runIO (atomically (getCompose m))) $ \exc ->
+          case fromException exc of
+            Just (asyncExc :: SomeAsyncException) -> throwIO asyncExc
+            Nothing -> do
+              crash callStack [] (BugFxExceptionReason (Strings.failedWaitingForResult exc))
+              fail "Thread crashed with uncaught exception waiting for result."
+      case futureStatus of
+        Right res -> return (Right res)
+        Left (FutureFailed err) -> return (Left err)
+        Left (FutureCancelled asyncExc) -> throwIO asyncExc
+        Left (FutureCrashed exc) -> throwIO exc
 
 -- |
 -- Cancel a future. The kill is marked runtime-owned and handed to a private
