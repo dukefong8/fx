@@ -3,7 +3,6 @@ module Main where
 import Control.Monad (forever)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Parallel (bindM2)
-import Data.List (isInfixOf)
 import Fx
 import qualified Fx.Fx as Internal
 import Fx.Future (Future, async, await, cancel)
@@ -640,8 +639,7 @@ main = hspec do
       Nothing -> expectationFailure "run did not end"
       Just (Left exc) ->
         case fromException exc :: Maybe Internal.FxException of
-          Just (Internal.FxException _ (Internal.BugFxExceptionReason msg) _) ->
-            msg `shouldSatisfy` isInfixOf "Waiting for a future that crashed"
+          Just (Internal.FxException _ (Internal.AsyncFxExceptionReason _) _) -> pure ()
           Just other -> expectationFailure ("unexpected failure: " ++ show other)
           Nothing -> expectationFailure ("not an FxException: " ++ show exc)
       Just (Right ()) -> expectationFailure "awaiting a canceled future returned normally"

@@ -18,7 +18,24 @@ import GHC.Stack (callStack)
 data Future err res
   = Future
       (Maybe ThreadId)
-      (Compose STM (Either (Maybe err)) res)
+      (Compose STM (Either (FutureError err)) res)
+
+-- |
+-- Why a future has no result.
+data FutureError err
+  = FutureFailed err
+  | FutureCancelled SomeAsyncException
+  | FutureCrashed
+
+instance Functor FutureError where
+  fmap f (FutureFailed err) = FutureFailed (f err)
+  fmap _ (FutureCancelled asyncExc) = FutureCancelled asyncExc
+  fmap _ FutureCrashed = FutureCrashed
+
+futureErrorOf :: SomeException -> FutureError err
+futureErrorOf exc = case fromException exc of
+  Just (asyncExc :: SomeAsyncException) -> FutureCancelled asyncExc
+  Nothing -> FutureCrashed
 
 instance Functor (Future err) where
   fmap f (Future tid result) = Future tid (fmap f result)
@@ -38,8 +55,8 @@ instance Bifunctor Future where
   bimap lf rf = mapImpl (mapCompose (fmap (bimap (fmap lf) rf)))
 
 mapImpl ::
-  ( Compose STM (Either (Maybe err1)) res1 ->
-    Compose STM (Either (Maybe err2)) res2
+  ( Compose STM (Either (FutureError err1)) res1 ->
+    Compose STM (Either (FutureError err2)) res2
   ) ->
   Future err1 res1 ->
   Future err2 res2
@@ -54,6 +71,10 @@ mapImpl fn (Future tid m) = Future tid (fn m)
 --
 -- Normal errors (the explicit @err@ parameter) will only propagate
 -- if you use `await` at some point.
+--
+-- A future canceled through 'cancel' or by its parent rethrows the
+-- cancellation async from 'await'. A synchronous crash still reports the
+-- waiting-for-a-crashed-future bug.
 --
 -- A child future is owned by the parent that forked it. When the parent
 -- enters its first scope cleanup, it cancels and joins its direct children
@@ -84,7 +105,7 @@ async (Fx m) =
             case ownership of
               Just False -> postAsync self (toException ThreadKilled)
               _ -> pure ()
-            atomically (void (tryPutTMVar futureVar (Left Nothing)))
+            atomically (void (tryPutTMVar futureVar (Left (futureErrorOf (toException ThreadKilled)))))
           exc -> throwIO exc
     -- Announce, fork and register under one uninterruptible mask. The sweep
     -- waits on in-flight intents before snapshotting, so a kill between the
@@ -139,11 +160,11 @@ async (Fx m) =
                     ( do
                         res <- runExceptT (runReaderT m (FxEnv uninterruptibleMask_ uninterruptibleMask_ inlineCrash runState env))
                         return $ do
-                          atomically (putTMVar futureVar (first Just res))
+                          atomically (putTMVar futureVar (first FutureFailed res))
                     )
                     ( \exc -> return $ do
                         handleInline exc
-                        atomically (putTMVar futureVar (Left Nothing))
+                        atomically (putTMVar futureVar (Left (futureErrorOf exc)))
                     )
               pure (Future Nothing (Compose (readTMVar futureVar)))
             else throwIO ThreadKilled
@@ -200,12 +221,12 @@ async (Fx m) =
                         -- otherwise turn a completed body into an empty future.
                         uninterruptibleMask_ do
                           removeSelf
-                          atomically (putTMVar futureVar (first Just res))
+                          atomically (putTMVar futureVar (first FutureFailed res))
                   )
                   ( \exc -> return $ do
                       phase <- unregisterOwnershipTreeIO runState tid
                       handlePhase phase exc
-                      atomically (putTMVar futureVar (Left Nothing))
+                      atomically (putTMVar futureVar (Left (futureErrorOf exc)))
                   )
             ) `onException` atomically (abortIntent runState)
           -- Record the fork, resolving the announced intent, before releasing
@@ -218,6 +239,10 @@ async (Fx m) =
 
 -- |
 -- Block until the future completes either with a result or an error.
+--
+-- A future canceled through 'cancel' or by its parent rethrows the
+-- cancellation async here. A future that crashed synchronously reports the
+-- waiting-for-a-crashed-future bug.
 await :: Future err res -> Fx env err res
 await (Future _ m) =
   Fx $ ReaderT $ \(FxEnv runIO _ crash _ _) ->
@@ -228,8 +253,9 @@ await (Future _ m) =
               futureStatus <- runIO (atomically (getCompose m))
               return $ case futureStatus of
                 Right res -> return (Right res)
-                Left (Just err) -> return (Left err)
-                Left Nothing -> fail "Waiting for a future that crashed"
+                Left (FutureFailed err) -> return (Left err)
+                Left (FutureCancelled asyncExc) -> throwIO asyncExc
+                Left FutureCrashed -> fail "Waiting for a future that crashed"
           )
           ( \(exc :: SomeException) ->
               case fromException exc of
@@ -247,7 +273,8 @@ await (Future _ m) =
 -- uninterruptible. A release wrapped in 'Fx.Scope.interruptibleRelease' is
 -- killed at its next interruptible operation when the surrounding release
 -- context is cancellable. The ownership mark is what keeps the resulting
--- 'ThreadKilled' from being classified as a foreign failure.
+-- 'ThreadKilled' from being classified as a foreign failure. Awaiting the
+-- canceled future rethrows the cancellation async from 'await'.
 cancel :: Future err res -> Fx env err' ()
 cancel (Future Nothing _) = return ()
 cancel (Future (Just tid) _) =
