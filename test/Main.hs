@@ -1,6 +1,7 @@
 module Main where
 
-import Control.Exception (AsyncException (..), SomeAsyncException)
+import qualified Control.Concurrent.Async as A
+import Control.Exception (AsyncException (..), SomeAsyncException, finally)
 import Control.Monad (forever)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Parallel (bindM2)
@@ -2354,6 +2355,95 @@ main = hspec do
             Nothing -> expectationFailure ("hung at delay " ++ show d)
             Just _ -> pure ()
     mapM_ trial [10000 .. 10600]
+
+  it "Fx concurrently matches async concurrently on sibling cleanup" do
+    asyncCleanedRef <- newIORef False
+    fxCleanedRef <- newIORef False
+    _ <- try @SomeException $
+      A.concurrently
+        (threadDelay 5000000 `finally` writeIORef asyncCleanedRef True)
+        (threadDelay 100000 >> error "boom")
+    asyncCleaned <- readIORef asyncCleanedRef
+    asyncCleaned `shouldBe` True
+    let scope :: Scope Void ()
+        scope = do
+          _ <- acquire (pure () :: Fx () Void ())
+          _ <- registerRelease
+            ( (runTotalIO $ \_ -> writeIORef fxCleanedRef True) :: Fx () Void ()
+            )
+          pure ()
+        child :: Fx () Void ()
+        child = scoping scope (runTotalIO (\_ -> threadDelay 5000000))
+        boom :: Fx () Void ()
+        boom = runTotalIO (\_ -> threadDelay 100000 >> error "boom")
+        body :: Fx () Void ()
+        body = void $ concurrently $ \lift -> (,) <$> lift child <*> lift boom
+    _ <- try @FxException (runFx body)
+    fxCleaned <- pollUntil 2000000 (readIORef fxCleanedRef)
+    fxCleaned `shouldBe` True
+
+  it "Fx await after cancel matches async wait after cancel" do
+    asyncCleanedRef <- newIORef False
+    fxCleanedRef <- newIORef False
+    a <- A.async (threadDelay 5000000 `finally` writeIORef asyncCleanedRef True)
+    threadDelay 100000
+    A.cancel a
+    asyncRes <- A.waitCatch a
+    case asyncRes of
+      Left _ -> pure ()
+      Right () -> expectationFailure "async wait after cancel returned normally"
+    asyncCleaned <- readIORef asyncCleanedRef
+    asyncCleaned `shouldBe` True
+    let scope :: InternalScope.Scope Void ()
+        scope = do
+          _ <- InternalScope.acquire (pure () :: Internal.Fx () Void ())
+          _ <- InternalScope.registerRelease
+            ( (Internal.runTotalIO $ \_ -> writeIORef fxCleanedRef True) :: Internal.Fx () Void ()
+            )
+          pure ()
+        child :: Internal.Fx () Void ()
+        child = InternalScope.scoping scope (Internal.runTotalIO (\_ -> threadDelay 5000000))
+        body :: Internal.Fx () Void ()
+        body = do
+          fut <- async child
+          Internal.runTotalIO $ \_ -> threadDelay 100000
+          cancel fut
+          await fut
+    fxRes <- try @Internal.FxException (Internal.runFxInIO body)
+    case fxRes of
+      Left (Internal.FxException _ (Internal.AsyncFxExceptionReason _) _) -> pure ()
+      Left exc -> expectationFailure ("Unexpected failure: " ++ show exc)
+      Right () -> expectationFailure "Fx await after cancel returned normally"
+    fxCleaned <- readIORef fxCleanedRef
+    fxCleaned `shouldBe` True
+
+  it "Fx race matches async race on loser cleanup" do
+    asyncCleanedRef <- newIORef False
+    fxCleanedRef <- newIORef False
+    asyncRes <-
+      A.race
+        ((threadDelay 5000000 `finally` writeIORef asyncCleanedRef True) >> pure ("slow" :: String))
+        (threadDelay 100000 >> pure ("winner" :: String))
+    asyncRes `shouldBe` Right "winner"
+    asyncCleaned <- pollUntil 2000000 (readIORef asyncCleanedRef)
+    asyncCleaned `shouldBe` True
+    let scope :: Scope Void ()
+        scope = do
+          _ <- acquire (pure () :: Fx () Void ())
+          _ <- registerRelease
+            ( (runTotalIO $ \_ -> writeIORef fxCleanedRef True) :: Fx () Void ()
+            )
+          pure ()
+        slow :: Fx () Void String
+        slow = scoping scope (runTotalIO (\_ -> threadDelay 5000000 >> pure "slow"))
+        fast :: Fx () Void String
+        fast = runTotalIO (\_ -> threadDelay 100000 >> pure "winner")
+        body :: Fx () Void String
+        body = concurrently $ \lift -> lift slow <|> lift fast
+    fxRes <- runFx body
+    fxRes `shouldBe` "winner"
+    fxCleaned <- pollUntil 2000000 (readIORef fxCleanedRef)
+    fxCleaned `shouldBe` True
 
   -- RunState protocol is pinned through observable behavior, not the
   -- registry internals: normal forks complete ("await on a pure future
