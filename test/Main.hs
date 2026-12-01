@@ -648,6 +648,118 @@ main = hspec do
     innerFinished <- readIORef innerFinishedRef
     innerFinished `shouldBe` False
 
+  it "A default release awaiting a canceled future is partial" do
+    childStartedVar <- newEmptyMVar
+    childGateVar <- newEmptyMVar
+    childReleasedRef <- newIORef False
+    earlierReleasedRef <- newIORef False
+    afterAwaitRef <- newIORef False
+    futRef <- newIORef (Nothing :: Maybe (Future Void ()))
+    resVar <- newEmptyMVar
+    let childScope :: InternalScope.Scope Void ()
+        childScope = do
+          _ <- InternalScope.acquire (pure () :: Internal.Fx () Void ())
+          _ <- InternalScope.registerRelease
+            ( (Internal.runTotalIO $ \_ -> writeIORef childReleasedRef True) :: Internal.Fx () Void ()
+            )
+          pure ()
+        child :: Internal.Fx () Void ()
+        child =
+          InternalScope.scoping childScope $ do
+            Internal.runTotalIO $ \_ -> putMVar childStartedVar ()
+            Internal.runTotalIO $ \_ -> takeMVar childGateVar
+        scope :: InternalScope.Scope Void ()
+        scope = do
+          _ <- InternalScope.acquire (pure () :: Internal.Fx () Void ())
+          _ <- InternalScope.registerRelease
+            ( (Internal.runTotalIO $ \_ -> writeIORef earlierReleasedRef True) :: Internal.Fx () Void ()
+            )
+          _ <- InternalScope.registerRelease
+            ( do
+                mfut <- Internal.runTotalIO $ \_ -> readIORef futRef
+                case mfut of
+                  Nothing -> pure ()
+                  Just fut -> do
+                    await fut
+                    Internal.runTotalIO $ \_ -> writeIORef afterAwaitRef True
+            )
+          pure ()
+        body :: Internal.Fx () Void ()
+        body = do
+          fut <- async child
+          Internal.runTotalIO $ \_ -> writeIORef futRef (Just fut)
+          Internal.runTotalIO $ \_ -> takeMVar childStartedVar
+          cancel fut
+    _ <- forkIO (try @SomeException (Internal.runFxInIO (InternalScope.scoping scope body)) >>= putMVar resVar)
+    res <- timeout 2000000 (takeMVar resVar)
+    case res of
+      Nothing -> expectationFailure "run did not end"
+      Just (Left exc) ->
+        case fromException exc :: Maybe Internal.FxException of
+          Just (Internal.FxException _ (Internal.AsyncFxExceptionReason _) _) -> pure ()
+          Just other -> expectationFailure ("unexpected failure: " ++ show other)
+          Nothing -> expectationFailure ("not an FxException: " ++ show exc)
+      Just (Right ()) -> expectationFailure "the cancellation was swallowed"
+    childReleased <- readIORef childReleasedRef
+    childReleased `shouldBe` True
+    earlierReleased <- readIORef earlierReleasedRef
+    earlierReleased `shouldBe` True
+    afterAwait <- readIORef afterAwaitRef
+    afterAwait `shouldBe` False
+
+  it "A default release awaiting a crashed future is partial" do
+    childReleasedRef <- newIORef False
+    earlierReleasedRef <- newIORef False
+    afterAwaitRef <- newIORef False
+    futRef <- newIORef (Nothing :: Maybe (Future Void ()))
+    resVar <- newEmptyMVar
+    let childScope :: InternalScope.Scope Void ()
+        childScope = do
+          _ <- InternalScope.acquire (pure () :: Internal.Fx () Void ())
+          _ <- InternalScope.registerRelease
+            ( (Internal.runTotalIO $ \_ -> writeIORef childReleasedRef True) :: Internal.Fx () Void ()
+            )
+          pure ()
+        child :: Internal.Fx () Void ()
+        child = InternalScope.scoping childScope (error "boom" :: Internal.Fx () Void ())
+        scope :: InternalScope.Scope Void ()
+        scope = do
+          _ <- InternalScope.acquire (pure () :: Internal.Fx () Void ())
+          _ <- InternalScope.registerRelease
+            ( (Internal.runTotalIO $ \_ -> writeIORef earlierReleasedRef True) :: Internal.Fx () Void ()
+            )
+          _ <- InternalScope.registerRelease
+            ( do
+                mfut <- Internal.runTotalIO $ \_ -> readIORef futRef
+                case mfut of
+                  Nothing -> pure ()
+                  Just fut -> do
+                    await fut
+                    Internal.runTotalIO $ \_ -> writeIORef afterAwaitRef True
+            )
+          pure ()
+        body :: Internal.Fx () Void ()
+        body = do
+          fut <- async child
+          Internal.runTotalIO $ \_ -> writeIORef futRef (Just fut)
+          await fut
+    _ <- forkIO (try @SomeException (Internal.runFxInIO (InternalScope.scoping scope body)) >>= putMVar resVar)
+    res <- timeout 2000000 (takeMVar resVar)
+    case res of
+      Nothing -> expectationFailure "run did not end"
+      Just (Left exc) ->
+        case fromException exc :: Maybe Internal.FxException of
+          Just (Internal.FxException _ (Internal.ErrorCallFxExceptionReason _) _) -> pure ()
+          Just other -> expectationFailure ("unexpected failure: " ++ show other)
+          Nothing -> expectationFailure ("not an FxException: " ++ show exc)
+      Just (Right ()) -> expectationFailure "the crash was swallowed"
+    childReleased <- readIORef childReleasedRef
+    childReleased `shouldBe` True
+    earlierReleased <- readIORef earlierReleasedRef
+    earlierReleased `shouldBe` True
+    afterAwait <- readIORef afterAwaitRef
+    afterAwait `shouldBe` False
+
   it "Abandoned run lets an in-flight release finish" do
     startedRef <- newIORef False
     finishedRef <- newIORef False
