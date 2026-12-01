@@ -73,8 +73,9 @@ mapImpl fn (Future tid m) = Future tid (fn m)
 -- if you use `await` at some point.
 --
 -- A future canceled through 'cancel' or by its parent rethrows the
--- cancellation async from 'await'. A synchronous crash is rethrown from
--- 'await' and reported with the original exception.
+-- cancellation async from 'await'. A synchronous crash is reported through
+-- 'await' as a waiting failure with the original exception. The child's fatal
+-- remains the run's report.
 --
 -- A child future is owned by the parent that forked it. When the parent
 -- enters its first scope cleanup, it cancels and joins its direct children
@@ -241,8 +242,9 @@ async (Fx m) =
 -- Block until the future completes either with a result or an error.
 --
 -- A future canceled through 'cancel' or by its parent rethrows the
--- cancellation async here. A future that crashed synchronously rethrows the
--- crash here and reports it with the original exception.
+-- cancellation async here. A future that crashed synchronously reports the
+-- waiting failure with the original exception. The child's fatal remains the
+-- run's report.
 await :: Future err res -> Fx env err res
 await (Future _ m) =
   Fx $ ReaderT $ \(FxEnv runIO _ crash _ _) ->
@@ -258,7 +260,9 @@ await (Future _ m) =
         Right res -> return (Right res)
         Left (FutureFailed err) -> return (Left err)
         Left (FutureCancelled asyncExc) -> throwIO asyncExc
-        Left (FutureCrashed exc) -> throwIO exc
+        Left (FutureCrashed exc) -> do
+          crash callStack [] (BugFxExceptionReason (Strings.failedWaitingForResult exc))
+          fail "Thread crashed with uncaught exception waiting for result."
 
 -- |
 -- Cancel a future. The kill is marked runtime-owned and handed to a private
