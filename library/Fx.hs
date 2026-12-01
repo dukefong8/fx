@@ -40,6 +40,7 @@ module Fx
     acquire,
     releasing,
     registerRelease,
+    interruptibleRelease,
 
     -- * Exceptions
     FxException (..),

@@ -101,9 +101,11 @@ data Starting
 -- Runtime and application environment.
 data FxEnv env
   = FxEnv
-      -- | Masking policy for user IO in the current context.
+      -- | Masking policy for user IO and `Fx.Future.await` in the current context.
       (forall a. IO a -> IO a)
-      -- | Masking policy used while `Fx.Future.await` waits for a future.
+      -- | Restore the masking state ambient before the current context's
+      -- mask. In a release this is the escape from the uninterruptible
+      -- chain; 'Fx.Scope.interruptibleRelease' swaps it in.
       (forall a. IO a -> IO a)
       -- | Crash.
       (CallStack -> [ThreadId] -> FxExceptionReason -> IO ())
@@ -197,9 +199,13 @@ mapTransformers fn (Fx m) = Fx (fn m)
 -- acquire runs at MaskedInterruptible and the body is unmasked. A kill
 -- reaches user IO and unwinds to the nearest scope, which runs its
 -- registered release. Releases are runtime cleanup and run under
--- 'uninterruptibleMask_', so a pending kill cannot land inside a release. The run keeps a registry of
--- live threads. Abandonment marks every live thread as runtime-owned, sends
--- each marked kill from a private deliverer, and joins on registry
+-- 'uninterruptibleMask_', so a pending kill cannot land inside a default
+-- release. A release wrapped in 'Fx.Scope.interruptibleRelease' applies the
+-- ambient restore to the whole action, including a nested 'scoping', and can
+-- be cancelled at an interruptible operation; it is then partial, and the
+-- earlier releases still run. An enclosing default release keeps it
+-- uninterruptible. The run keeps a registry of live threads. Abandonment marks every live thread as runtime-owned,
+-- sends each marked kill from a private deliverer, and joins on registry
 -- quiescence. Marking before delivery is what lets a thread tell a runtime
 -- kill from a foreign one: a foreign 'ThreadKilled' or any other async is
 -- posted as a fatal failure, never swallowed as cancellation. Cleanup depth
@@ -218,9 +224,10 @@ mapTransformers fn (Fx m) = Fx (fn m)
 -- before the release runs, so the release cannot close a resource a child
 -- still uses. A normal run return marks and cancels every live child, then
 -- returns without joining its release. A parent without a scope cancels its
--- children after its body returns, without joining. A release already in
--- progress finishes after the parent returns. Abandonment and failure join
--- instead.
+-- children after its body returns, without joining. A default release
+-- already in progress finishes after the parent returns; an
+-- 'Fx.Scope.interruptibleRelease' can be cut short. Abandonment and failure
+-- join instead.
 --
 -- A @safe@ foreign call is not interruptible while it runs, so a thread
 -- blocked in one delays its own deliverer and the join.

@@ -18,7 +18,7 @@ Which is a `Monad` among other things.
 
 And it performs, because it is implemented simply as a modification of the Reader pattern.
 
-It supports leakless structured concurrency declarable via `Alternative` and `Applicative` interfaces. Similar to the `Concurrently` abstraction from [`async`](https://hackage.haskell.org/package/async). It does not lose threads or errors. The errors get compile-time checked to be handled. A child future is owned by its parent. When a parent enters its first scope cleanup, it cancels and joins its direct children before the release runs, so the release cannot close a resource a child still uses. A parent without a scope cancels its children after its body returns. When the run returns, every live future is canceled. A release already in progress is allowed to finish after the parent returns.
+It supports leakless structured concurrency declarable via `Alternative` and `Applicative` interfaces. Similar to the `Concurrently` abstraction from [`async`](https://hackage.haskell.org/package/async). It does not lose threads or errors. The errors get compile-time checked to be handled. A child future is owned by its parent. When a parent enters its first scope cleanup, it cancels and joins its direct children before the release runs, so the release cannot close a resource a child still uses. A parent without a scope cancels its children after its body returns. When the run returns, every live future is canceled. A default release already in progress is allowed to finish after the parent returns; a release wrapped in `interruptibleRelease` can be cut short.
 
 It provides for leakless resource management via the type:
 
@@ -36,6 +36,13 @@ cancellable at the blocking operation. If a blocking acquire allocates
 before it blocks, it must register its own rollback before the blocking
 point. The runtime has no release action to run until the acquire returns
 its release.
+
+By default, a release runs under an uninterruptible mask and completes even
+when a kill is pending. Wrap a release in `interruptibleRelease` to let it be
+cancelled at an interruptible operation, including through a nested scope.
+The release chain still runs the earlier releases; the cancelled release is
+partial, so opt in only when a partial release is safe. An enclosing default
+release keeps the wrapped action uninterruptible.
 
 Inspired by principles like [Ports and Adapters](https://en.wikipedia.org/wiki/Hexagonal_architecture_(software)) (Hexagonal Architecture), `fx` helps isolate the infrastructure concerns from pure domain logic.
 

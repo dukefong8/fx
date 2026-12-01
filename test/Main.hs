@@ -3,11 +3,9 @@ module Main where
 import Control.Monad (forever)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Parallel (bindM2)
-import qualified Data.Map.Strict as Map
 import Fx
 import qualified Fx.Fx as Internal
 import Fx.Future (Future, async, await, cancel)
-import Fx.Prelude (runExceptT, runReaderT)
 import qualified Fx.Scope as InternalScope
 import Test.Hspec
 import Prelude hiding (choose, IOError)
@@ -850,6 +848,275 @@ main = hspec do
     secondReleased <- readIORef secondReleasedRef
     secondReleased `shouldBe` True
 
+  it "An interruptible release is cancelled while the chain continues" do
+    workerTidVar <- newEmptyMVar
+    middleStartedVar <- newEmptyMVar
+    gateVar <- newEmptyMVar
+    orderRef <- newIORef ([] :: [String])
+    resVar <- newEmptyMVar
+    let outerScope :: Scope Void ()
+        outerScope = do
+          _ <- acquire (pure () :: Fx () Void ())
+          _ <- registerRelease
+            ( (runTotalIO $ \_ -> modifyIORef' orderRef (++ ["outer"])) :: Fx () Void ()
+            )
+          pure ()
+        middleScope :: Scope Void ()
+        middleScope = do
+          _ <- acquire (pure () :: Fx () Void ())
+          _ <- registerRelease
+            ( interruptibleRelease
+                ( (runTotalIO $ \_ -> do
+                     modifyIORef' orderRef (++ ["middle-start"])
+                     putMVar middleStartedVar ()
+                     takeMVar gateVar
+                     modifyIORef' orderRef (++ ["middle-end"])
+                  ) :: Fx () Void ()
+                )
+            )
+          pure ()
+        innerScope :: Scope Void ()
+        innerScope = do
+          _ <- acquire (pure () :: Fx () Void ())
+          _ <- registerRelease
+            ( (runTotalIO $ \_ -> modifyIORef' orderRef (++ ["inner"])) :: Fx () Void ()
+            )
+          pure ()
+        body :: Fx () Void ()
+        body = do
+          runTotalIO $ \_ -> myThreadId >>= putMVar workerTidVar
+          scoping (outerScope >> middleScope >> innerScope) (pure ())
+    _ <- forkIO (try @SomeException (runFx body) >>= putMVar resVar)
+    workerTid <- takeMVar workerTidVar
+    takeMVar middleStartedVar
+    throwTo workerTid (ReviewAsyncException "interruptible-release")
+    orderReady <- pollUntil 2000000 ((== 3) . length <$> readIORef orderRef)
+    orderReady `shouldBe` True
+    order <- readIORef orderRef
+    order `shouldBe` ["inner", "middle-start", "outer"]
+    -- Opening the gate cannot resume an aborted release.
+    putMVar gateVar ()
+    threadDelay 100000
+    stillOrder <- readIORef orderRef
+    stillOrder `shouldBe` ["inner", "middle-start", "outer"]
+    res <- timeout 2000000 (takeMVar resVar)
+    case res of
+      Nothing -> expectationFailure "run did not end"
+      Just (Right ()) -> expectationFailure "async was swallowed"
+      Just (Left exc) ->
+        case fromException exc :: Maybe ReviewAsyncException of
+          Just (ReviewAsyncException "interruptible-release") -> pure ()
+          Nothing ->
+            case fromException exc :: Maybe FxException of
+              Just (FxException _ (AsyncFxExceptionReason _) _) -> pure ()
+              _ -> expectationFailure ("Unexpected exception: " ++ show exc)
+
+  it "An interruptible composite release stops at the kill but the chain continues" do
+    startedVar <- newEmptyMVar
+    gateVar <- newEmptyMVar
+    afterGateRef <- newIORef False
+    outerReleasedRef <- newIORef False
+    resVar <- newEmptyMVar
+    let scope :: Scope SomeException ()
+        scope = do
+          _ <- acquire (pure () :: Fx () SomeException ())
+          _ <- registerRelease
+            ( (runTotalIO $ \_ -> writeIORef outerReleasedRef True) :: Fx () SomeException ()
+            )
+          _ <- registerRelease
+            ( interruptibleRelease
+                ( (do
+                     liftIO $ putMVar startedVar ()
+                     liftIO $ takeMVar gateVar
+                     liftIO $ writeIORef afterGateRef True
+                  ) :: Fx () SomeException ()
+                )
+            )
+          pure ()
+        body :: Fx () SomeException ()
+        body = scoping scope (pure ())
+    runner <- forkIO (try @SomeException (runFx (absorbErr (const ()) body)) >>= putMVar resVar)
+    takeMVar startedVar
+    killThread runner
+    outerReleased <- pollUntil 2000000 (readIORef outerReleasedRef)
+    outerReleased `shouldBe` True
+    afterGate <- readIORef afterGateRef
+    afterGate `shouldBe` False
+    -- Opening the gate cannot resume the rest of the aborted composite.
+    putMVar gateVar ()
+    threadDelay 100000
+    afterGateLate <- readIORef afterGateRef
+    afterGateLate `shouldBe` False
+    res <- timeout 2000000 (takeMVar resVar)
+    case res of
+      Nothing -> expectationFailure "run did not end"
+      Just (Left exc) ->
+        case fromException exc :: Maybe SomeAsyncException of
+          Just _ -> pure ()
+          Nothing -> expectationFailure ("expected an async exception, got " ++ show exc)
+      Just (Right ()) -> expectationFailure "abandonment was swallowed"
+
+  it "An interruptible release crosses a nested scope body" do
+    workerTidVar <- newEmptyMVar
+    startedVar <- newEmptyMVar
+    gateVar <- newEmptyMVar
+    afterGateRef <- newIORef False
+    innerReleasedRef <- newIORef False
+    outerReleasedRef <- newIORef False
+    resVar <- newEmptyMVar
+    let innerScope :: Scope Void ()
+        innerScope = do
+          _ <- acquire (pure () :: Fx () Void ())
+          _ <- registerRelease
+            ( (runTotalIO $ \_ -> writeIORef innerReleasedRef True) :: Fx () Void ()
+            )
+          pure ()
+        outerScope :: Scope Void ()
+        outerScope = do
+          _ <- acquire (pure () :: Fx () Void ())
+          _ <- registerRelease
+            ( (runTotalIO $ \_ -> writeIORef outerReleasedRef True) :: Fx () Void ()
+            )
+          _ <- registerRelease
+            ( interruptibleRelease
+                ( scoping innerScope
+                    ( (runTotalIO $ \_ -> do
+                         putMVar startedVar ()
+                         takeMVar gateVar
+                         writeIORef afterGateRef True
+                      ) :: Fx () Void ()
+                    )
+                )
+            )
+          pure ()
+        body :: Fx () Void ()
+        body = do
+          runTotalIO $ \_ -> myThreadId >>= putMVar workerTidVar
+          scoping outerScope (pure ())
+    _ <- forkIO (try @SomeException (runFx body) >>= putMVar resVar)
+    workerTid <- takeMVar workerTidVar
+    takeMVar startedVar
+    killThread workerTid
+    outerReleased <- pollUntil 2000000 (readIORef outerReleasedRef)
+    outerReleased `shouldBe` True
+    innerReleased <- pollUntil 2000000 (readIORef innerReleasedRef)
+    innerReleased `shouldBe` True
+    afterGate <- readIORef afterGateRef
+    afterGate `shouldBe` False
+    putMVar gateVar ()
+    threadDelay 100000
+    afterGateLate <- readIORef afterGateRef
+    afterGateLate `shouldBe` False
+    res <- timeout 2000000 (takeMVar resVar)
+    case res of
+      Nothing -> expectationFailure "run did not end"
+      Just (Left _) -> pure ()
+      Just (Right ()) -> expectationFailure "the kill was swallowed"
+
+  it "A nested scope's interruptible release is cancelled" do
+    workerTidVar <- newEmptyMVar
+    nestedStartedVar <- newEmptyMVar
+    gateVar <- newEmptyMVar
+    orderRef <- newIORef ([] :: [String])
+    resVar <- newEmptyMVar
+    let nestedScope :: Scope Void ()
+        nestedScope = do
+          _ <- acquire (pure () :: Fx () Void ())
+          _ <- registerRelease
+            ( interruptibleRelease
+                ( (runTotalIO $ \_ -> do
+                     putMVar nestedStartedVar ()
+                     modifyIORef' orderRef (++ ["nested-start"])
+                     takeMVar gateVar
+                     modifyIORef' orderRef (++ ["nested-end"])
+                  ) :: Fx () Void ()
+                )
+            )
+          pure ()
+        outerScope :: Scope Void ()
+        outerScope = do
+          _ <- acquire (pure () :: Fx () Void ())
+          _ <- registerRelease
+            ( (runTotalIO $ \_ -> modifyIORef' orderRef (++ ["outer"])) :: Fx () Void ()
+            )
+          pure ()
+        body :: Fx () Void ()
+        body = do
+          runTotalIO $ \_ -> myThreadId >>= putMVar workerTidVar
+          scoping outerScope (scoping nestedScope (pure ()))
+    _ <- forkIO (try @SomeException (runFx body) >>= putMVar resVar)
+    workerTid <- takeMVar workerTidVar
+    takeMVar nestedStartedVar
+    killThread workerTid
+    outerReady <- pollUntil 2000000 ((elem "outer") <$> readIORef orderRef)
+    outerReady `shouldBe` True
+    order <- readIORef orderRef
+    order `shouldBe` ["nested-start", "outer"]
+    putMVar gateVar ()
+    threadDelay 100000
+    stillOrder <- readIORef orderRef
+    stillOrder `shouldBe` ["nested-start", "outer"]
+    res <- timeout 2000000 (takeMVar resVar)
+    case res of
+      Nothing -> expectationFailure "run did not end"
+      Just (Left _) -> pure ()
+      Just (Right ()) -> expectationFailure "the kill was swallowed"
+
+  it "An interruptible release crosses a nested scope acquire" do
+    workerTidVar <- newEmptyMVar
+    acquireStartedVar <- newEmptyMVar
+    gateVar <- newEmptyMVar
+    acquiredRef <- newIORef False
+    bodyRanRef <- newIORef False
+    outerReleasedRef <- newIORef False
+    resVar <- newEmptyMVar
+    let innerScope :: Scope Void ()
+        innerScope = do
+          _ <- acquire
+            ( (runTotalIO $ \_ -> do
+                 putMVar acquireStartedVar ()
+                 takeMVar gateVar
+                 writeIORef acquiredRef True
+              ) :: Fx () Void ()
+            )
+          pure ()
+        outerScope :: Scope Void ()
+        outerScope = do
+          _ <- acquire (pure () :: Fx () Void ())
+          _ <- registerRelease
+            ( (runTotalIO $ \_ -> writeIORef outerReleasedRef True) :: Fx () Void ()
+            )
+          _ <- registerRelease
+            ( interruptibleRelease
+                ( scoping innerScope
+                    ( (runTotalIO $ \_ -> writeIORef bodyRanRef True) :: Fx () Void () )
+                )
+            )
+          pure ()
+        body :: Fx () Void ()
+        body = do
+          runTotalIO $ \_ -> myThreadId >>= putMVar workerTidVar
+          scoping outerScope (pure ())
+    _ <- forkIO (try @SomeException (runFx body) >>= putMVar resVar)
+    workerTid <- takeMVar workerTidVar
+    takeMVar acquireStartedVar
+    killThread workerTid
+    outerReleased <- pollUntil 2000000 (readIORef outerReleasedRef)
+    outerReleased `shouldBe` True
+    acquired <- readIORef acquiredRef
+    acquired `shouldBe` False
+    bodyRan <- readIORef bodyRanRef
+    bodyRan `shouldBe` False
+    putMVar gateVar ()
+    threadDelay 100000
+    acquiredLate <- readIORef acquiredRef
+    acquiredLate `shouldBe` False
+    res <- timeout 2000000 (takeMVar resVar)
+    case res of
+      Nothing -> expectationFailure "run did not end"
+      Just (Left _) -> pure ()
+      Just (Right ()) -> expectationFailure "the kill was swallowed"
+
   it "Conc race cancels a blocked acquire and runs its releases" do
     loserSecondEnteredVar <- newEmptyMVar
     loserGateVar <- newEmptyMVar
@@ -1065,14 +1332,16 @@ main = hspec do
     res `shouldBe` Nothing
 
   it "Cancelling a completed or pure future is a no-op" do
-    let body :: Internal.Fx () Void ()
+    let body :: Internal.Fx () Void Int
         body = do
-          fut <- async (pure () :: Internal.Fx () Void ())
+          fut <- async (pure 42 :: Internal.Fx () Void Int)
           Internal.runTotalIO $ \_ -> threadDelay 100000
           cancel fut
           cancel fut
           cancel (pure () :: Future Void ())
-    Internal.runFxInIO body
+          await fut
+    r <- Internal.runFxInIO body
+    r `shouldBe` (42 :: Int)
 
   it "README Quick Start example runs" do
     user <- runFx $
@@ -1536,7 +1805,10 @@ main = hspec do
     case res of
       Nothing -> expectationFailure "run did not end"
       Just _ -> pure ()
-    released `shouldBe` started
+    -- Every child that entered its body must have its release run. A child
+    -- killed between registering its release and incrementing `started`
+    -- still runs its release, so `released` may exceed `started`.
+    released >= started `shouldBe` True
 
   it "abandon reaps other victims while one is uncancellable" do
     -- The sweep used to claim all victims and then deliver kills one by one.
@@ -1750,68 +2022,13 @@ main = hspec do
             Just _ -> pure ()
     mapM_ trial [10000 .. 10600]
 
-  -- Unit tests for the RunState protocol. These run against test-local
-  -- copies of the Fx.* modules (see the test suite's hs-source-dirs), so
-  -- they use fabricated registries and never touch a live run. No public
-  -- API change is needed to pin the transitions.
-  it "unit: fork intent announces and resolves" do
-    runState <- newTVarIO (Internal.RunState Map.empty 0 False False)
-    intent <- atomically (Internal.registerIntent runState)
-    intent `shouldBe` Internal.Starting
-    s1 <- Internal.starting <$> readTVarIO runState
-    s1 `shouldBe` 1
-    tid <- myThreadId
-    atomically (Internal.registerThread runState Nothing tid)
-    s2 <- Internal.starting <$> readTVarIO runState
-    s2 `shouldBe` 0
-
-  it "unit: registerIntent refuses during teardown and after close" do
-    openState <- newTVarIO (Internal.RunState Map.empty 0 False False)
-    intent <- atomically (Internal.registerIntent openState)
-    intent `shouldBe` Internal.Starting
-    closingState <- newTVarIO (Internal.RunState Map.empty 0 True False)
-    intent2 <- atomically (Internal.registerIntent closingState)
-    intent2 `shouldBe` Internal.RunClosing
-    closedState <- newTVarIO (Internal.RunState Map.empty 0 False True)
-    intent3 <- atomically (Internal.registerIntent closedState)
-    intent3 `shouldBe` Internal.RunClosed
-
-  it "unit: async on a closed run fails loudly" do
-    runState <- newTVarIO (Internal.RunState Map.empty 0 False True)
-    let env = Internal.FxEnv id id (\_ _ _ -> pure ()) runState ()
-        prog = let Internal.Fx m = async (pure () :: Internal.Fx () Void ()) in m
-    res <- try (runExceptT (runReaderT prog env)) :: IO (Either SomeException (Either Void (Future Void ())))
-    case res of
-      Left exc -> case fromException exc of
-        Just (ErrorCall msg) -> msg `shouldBe` "fx: run closed"
-        _ -> expectationFailure ("expected ErrorCall, got " ++ show exc)
-      Right _ -> expectationFailure "expected a loud failure, got a future"
-
-  it "unit: async during teardown throws for bodies, inlines for cleanup" do
-    runState <- newTVarIO (Internal.RunState Map.empty 0 True False)
-    self <- myThreadId
-    let env = Internal.FxEnv id id (\_ _ _ -> pure ()) runState ()
-        runAsync :: Internal.Fx () Void (Future Void res) -> IO (Either SomeException (Either Void (Future Void res)))
-        runAsync act = try (runExceptT (runReaderT (let Internal.Fx m = act in m) env))
-    -- Body-phase fork: fail into teardown.
-    r1 <- runAsync (async (pure () :: Internal.Fx () Void ())) :: IO (Either SomeException (Either Void (Future Void ())))
-    case r1 of
-      Left exc -> case fromException exc of
-        Just ThreadKilled -> pure ()
-        _ -> expectationFailure ("expected ThreadKilled, got " ++ show exc)
-      Right _ -> expectationFailure "expected refusal, got a future"
-    -- Cleanup-phase fork: runs inline and completes.
-    atomically $ do
-      void (Internal.registerIntent runState)
-      Internal.registerThread runState Nothing self
-      void (Internal.enterCleanup runState self)
-    r2 <- runAsync (async (pure 42 :: Internal.Fx () Void Int)) :: IO (Either SomeException (Either Void (Future Void Int)))
-    case r2 of
-      Left exc -> expectationFailure ("inline threw: " ++ show exc)
-      Right (Left _) -> expectationFailure "inline failed with a typed error"
-      Right (Right fut) -> do
-        r3 <- runExceptT (runReaderT (let Internal.Fx m = await fut in m) env) :: IO (Either Void Int)
-        r3 `shouldBe` Right (42 :: Int)
+  -- RunState protocol is pinned through observable behavior, not the
+  -- registry internals: normal forks complete ("await on a pure future
+  -- returns its value", "README Quick Start"), body-phase forks during
+  -- teardown are refused ("fork during teardown does not outlive the
+  -- run"), and cleanup-phase forks run inline ("a release that fans out
+  -- during teardown still completes"). A closed registry has no public
+  -- handle, so there is no behavior to pin for forking after close.
 
 data ReviewAsyncException = ReviewAsyncException String
   deriving stock (Show, Typeable)

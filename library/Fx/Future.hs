@@ -220,12 +220,12 @@ async (Fx m) =
 -- Block until the future completes either with a result or an error.
 await :: Future err res -> Fx env err res
 await (Future _ m) =
-  Fx $ ReaderT $ \(FxEnv _ unmask crash _ _) ->
+  Fx $ ReaderT $ \(FxEnv runIO _ crash _ _) ->
     ExceptT $
       join $
         catch
           ( do
-              futureStatus <- unmask (atomically (getCompose m))
+              futureStatus <- runIO (atomically (getCompose m))
               return $ case futureStatus of
                 Right res -> return (Right res)
                 Left (Just err) -> return (Left err)
@@ -242,9 +242,11 @@ await (Future _ m) =
 -- |
 -- Cancel a future. The kill is marked runtime-owned and handed to a private
 -- deliverer, so the call returns without waiting for a target parked in an
--- uninterruptible acquire or an interruptible body. A target in release is
--- killed only after the release completes, because cleanup is
--- uninterruptible. The ownership mark is what keeps the resulting
+-- uninterruptible acquire or an interruptible body. A target in a default
+-- release is killed only after the release completes, because cleanup is
+-- uninterruptible. A release wrapped in 'Fx.Scope.interruptibleRelease' is
+-- killed at its next interruptible operation when the surrounding release
+-- context is cancellable. The ownership mark is what keeps the resulting
 -- 'ThreadKilled' from being classified as a foreign failure.
 cancel :: Future err res -> Fx env err' ()
 cancel (Future Nothing _) = return ()
