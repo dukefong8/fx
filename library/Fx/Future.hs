@@ -25,17 +25,17 @@ data Future err res
 data FutureError err
   = FutureFailed err
   | FutureCancelled SomeAsyncException
-  | FutureCrashed
+  | FutureCrashed SomeException
 
 instance Functor FutureError where
   fmap f (FutureFailed err) = FutureFailed (f err)
   fmap _ (FutureCancelled asyncExc) = FutureCancelled asyncExc
-  fmap _ FutureCrashed = FutureCrashed
+  fmap _ (FutureCrashed exc) = FutureCrashed exc
 
 futureErrorOf :: SomeException -> FutureError err
 futureErrorOf exc = case fromException exc of
   Just (asyncExc :: SomeAsyncException) -> FutureCancelled asyncExc
-  Nothing -> FutureCrashed
+  Nothing -> FutureCrashed exc
 
 instance Functor (Future err) where
   fmap f (Future tid result) = Future tid (fmap f result)
@@ -73,8 +73,8 @@ mapImpl fn (Future tid m) = Future tid (fn m)
 -- if you use `await` at some point.
 --
 -- A future canceled through 'cancel' or by its parent rethrows the
--- cancellation async from 'await'. A synchronous crash still reports the
--- waiting-for-a-crashed-future bug.
+-- cancellation async from 'await'. A synchronous crash is rethrown from
+-- 'await' and reported with the original exception.
 --
 -- A child future is owned by the parent that forked it. When the parent
 -- enters its first scope cleanup, it cancels and joins its direct children
@@ -241,8 +241,8 @@ async (Fx m) =
 -- Block until the future completes either with a result or an error.
 --
 -- A future canceled through 'cancel' or by its parent rethrows the
--- cancellation async here. A future that crashed synchronously reports the
--- waiting-for-a-crashed-future bug.
+-- cancellation async here. A future that crashed synchronously rethrows the
+-- crash here and reports it with the original exception.
 await :: Future err res -> Fx env err res
 await (Future _ m) =
   Fx $ ReaderT $ \(FxEnv runIO _ crash _ _) ->
@@ -255,7 +255,7 @@ await (Future _ m) =
                 Right res -> return (Right res)
                 Left (FutureFailed err) -> return (Left err)
                 Left (FutureCancelled asyncExc) -> throwIO asyncExc
-                Left FutureCrashed -> fail "Waiting for a future that crashed"
+                Left (FutureCrashed exc) -> throwIO exc
           )
           ( \(exc :: SomeException) ->
               case fromException exc of
