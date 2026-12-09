@@ -3,9 +3,12 @@ module Main where
 import qualified Control.Concurrent.Async as A
 import Control.Exception (AsyncException (..), SomeAsyncException, finally)
 import Control.Monad (forever)
+import qualified Control.Monad.Class.MonadTimer as Timer
 import Control.Monad.IO.Class (liftIO)
+import Control.Monad.IOSim (IOSim, runSimOrThrow)
 import Control.Monad.Parallel (bindM2)
 import Fx
+import qualified Fx.Conc as InternalConc
 import qualified Fx.Fx as Internal
 import Fx.Future (Future, async, await, cancel)
 import qualified Fx.Scope as InternalScope
@@ -94,26 +97,26 @@ main = hspec do
 
   it "Scope releases on body typed error" do
     releasedRef <- newIORef False
-    let scope :: Scope String ()
+    let scope :: Scope IO String ()
         scope = do
-          _ <- acquire (pure () :: Fx () String ())
-          _ <- registerRelease (runTotalIO (\_ -> writeIORef releasedRef True) :: Fx () String ())
+          _ <- acquire (pure () :: Fx IO () String ())
+          _ <- registerRelease (runTotalIO (\_ -> writeIORef releasedRef True) :: Fx IO () String ())
           pure ()
-        body :: Fx () String ()
+        body :: Fx IO () String ()
         body = throwErr "boom"
-    res <- runFx (exposeErr (scoping scope body) :: Fx () Void (Either String ()))
+    res <- runFx (exposeErr (scoping scope body) :: Fx IO () Void (Either String ()))
     res `shouldBe` Left "boom"
     released <- readIORef releasedRef
     released `shouldBe` True
 
   it "Scope releases on body exception" do
     releasedRef <- newIORef False
-    let scope :: Scope Void ()
+    let scope :: Scope IO Void ()
         scope = do
-          _ <- acquire (pure () :: Fx () Void ())
-          _ <- registerRelease (runTotalIO (\_ -> writeIORef releasedRef True) :: Fx () Void ())
+          _ <- acquire (pure () :: Fx IO () Void ())
+          _ <- registerRelease (runTotalIO (\_ -> writeIORef releasedRef True) :: Fx IO () Void ())
           pure ()
-        body :: Fx () Void ()
+        body :: Fx IO () Void ()
         body = runTotalIO (\_ -> error "boom")
     res <- try (runFx (scoping scope body)) :: IO (Either FxException ())
     case res of
@@ -124,12 +127,12 @@ main = hspec do
 
   it "Scope releases exactly once on body kill" do
     countRef <- newIORef (0 :: Int)
-    let scope :: Scope Void ()
+    let scope :: Scope IO Void ()
         scope = do
-          _ <- acquire (pure () :: Fx () Void ())
-          _ <- registerRelease (runTotalIO (\_ -> modifyIORef' countRef (+ 1)) :: Fx () Void ())
+          _ <- acquire (pure () :: Fx IO () Void ())
+          _ <- registerRelease (runTotalIO (\_ -> modifyIORef' countRef (+ 1)) :: Fx IO () Void ())
           pure ()
-        body :: Fx () Void ()
+        body :: Fx IO () Void ()
         body = runTotalIO $ \_ -> do
           self <- myThreadId
           _ <- forkIO (threadDelay 50000 >> killThread self)
@@ -144,38 +147,38 @@ main = hspec do
 
   it "Chained Scopes release the earlier resource on later Left" do
     releasedRef <- newIORef False
-    let first :: Scope String Int
+    let first :: Scope IO String Int
         first = do
-          a <- acquire (pure 1 :: Fx () String Int)
-          _ <- registerRelease (runTotalIO (\_ -> writeIORef releasedRef True) :: Fx () String ())
+          a <- acquire (pure 1 :: Fx IO () String Int)
+          _ <- registerRelease (runTotalIO (\_ -> writeIORef releasedRef True) :: Fx IO () String ())
           pure a
-        failing :: Scope String Int
-        failing = acquire (throwErr "boom" :: Fx () String Int)
-        chained :: Scope String (Int, Int)
+        failing :: Scope IO String Int
+        failing = acquire (throwErr "boom" :: Fx IO () String Int)
+        chained :: Scope IO String (Int, Int)
         chained = do
           a <- first
           b <- failing
           pure (a, b)
-    res <- runFx (exposeErr (scoping chained (pure ())) :: Fx () Void (Either String ()))
+    res <- runFx (exposeErr (scoping chained (pure ())) :: Fx IO () Void (Either String ()))
     res `shouldBe` Left "boom"
     released <- readIORef releasedRef
     released `shouldBe` True
 
   it "Chained Scopes release the earlier resource on later throw" do
     releasedRef <- newIORef False
-    let first :: Scope Void Int
+    let first :: Scope IO Void Int
         first = do
-          a <- acquire (pure 1 :: Fx () Void Int)
-          _ <- registerRelease (runTotalIO (\_ -> writeIORef releasedRef True) :: Fx () Void ())
+          a <- acquire (pure 1 :: Fx IO () Void Int)
+          _ <- registerRelease (runTotalIO (\_ -> writeIORef releasedRef True) :: Fx IO () Void ())
           pure a
-        throwing :: Scope Void Int
-        throwing = acquire (runTotalIO (\_ -> error "boom") :: Fx () Void Int)
-        chained :: Scope Void (Int, Int)
+        throwing :: Scope IO Void Int
+        throwing = acquire (runTotalIO (\_ -> error "boom") :: Fx IO () Void Int)
+        chained :: Scope IO Void (Int, Int)
         chained = do
           a <- first
           b <- throwing
           pure (a, b)
-    res <- try (runFx (scoping chained (pure ()) :: Fx () Void ())) :: IO (Either FxException ())
+    res <- try (runFx (scoping chained (pure ()) :: Fx IO () Void ())) :: IO (Either FxException ())
     case res of
       Left _ -> return ()
       Right _ -> expectationFailure "No exception"
@@ -184,16 +187,16 @@ main = hspec do
 
   it "Applicative Scopes release the earlier resource on partial failure" do
     releasedRef <- newIORef False
-    let first :: Scope String Int
+    let first :: Scope IO String Int
         first = do
-          a <- acquire (pure 1 :: Fx () String Int)
-          _ <- registerRelease (runTotalIO (\_ -> writeIORef releasedRef True) :: Fx () String ())
+          a <- acquire (pure 1 :: Fx IO () String Int)
+          _ <- registerRelease (runTotalIO (\_ -> writeIORef releasedRef True) :: Fx IO () String ())
           pure a
-        failing :: Scope String Int
-        failing = acquire (throwErr "boom" :: Fx () String Int)
-        chained :: Scope String (Int, Int)
+        failing :: Scope IO String Int
+        failing = acquire (throwErr "boom" :: Fx IO () String Int)
+        chained :: Scope IO String (Int, Int)
         chained = (,) <$> first <*> failing
-    res <- runFx (exposeErr (scoping chained (pure ())) :: Fx () Void (Either String ()))
+    res <- runFx (exposeErr (scoping chained (pure ())) :: Fx IO () Void (Either String ()))
     res `shouldBe` Left "boom"
     released <- readIORef releasedRef
     released `shouldBe` True
@@ -201,17 +204,17 @@ main = hspec do
   it "All releases run when the first fails, keeping the first error" do
     ranARef <- newIORef False
     ranBRef <- newIORef False
-    let scope :: Scope String ()
+    let scope :: Scope IO String ()
         scope = do
-          _ <- acquire (pure () :: Fx () String ())
+          _ <- acquire (pure () :: Fx IO () String ())
           _ <- registerRelease (do
-            runTotalIO (\_ -> writeIORef ranARef True) :: Fx () String ()
+            runTotalIO (\_ -> writeIORef ranARef True) :: Fx IO () String ()
             throwErr "errA")
           _ <- registerRelease (do
-            runTotalIO (\_ -> writeIORef ranBRef True) :: Fx () String ()
+            runTotalIO (\_ -> writeIORef ranBRef True) :: Fx IO () String ()
             throwErr "errB")
           pure ()
-    res <- runFx (exposeErr (scoping scope (pure ())) :: Fx () Void (Either String ()))
+    res <- runFx (exposeErr (scoping scope (pure ())) :: Fx IO () Void (Either String ()))
     res `shouldBe` Left "errB"
     ranA <- readIORef ranARef
     ranB <- readIORef ranBRef
@@ -220,13 +223,13 @@ main = hspec do
 
   it "All releases run when the first throws" do
     ranRef <- newIORef False
-    let scope :: Scope Void ()
+    let scope :: Scope IO Void ()
         scope = do
-          _ <- acquire (pure () :: Fx () Void ())
-          _ <- registerRelease (runTotalIO (\_ -> writeIORef ranRef True) :: Fx () Void ())
-          _ <- registerRelease (runTotalIO (\_ -> error "boom") :: Fx () Void ())
+          _ <- acquire (pure () :: Fx IO () Void ())
+          _ <- registerRelease (runTotalIO (\_ -> writeIORef ranRef True) :: Fx IO () Void ())
+          _ <- registerRelease (runTotalIO (\_ -> error "boom") :: Fx IO () Void ())
           pure ()
-    res <- try (runFx (scoping scope (pure ()) :: Fx () Void ())) :: IO (Either FxException ())
+    res <- try (runFx (scoping scope (pure ()) :: Fx IO () Void ())) :: IO (Either FxException ())
     case res of
       Left _ -> return ()
       Right _ -> expectationFailure "No exception"
@@ -234,7 +237,7 @@ main = hspec do
     ran `shouldBe` True
 
   it "liftIO does not swallow an async kill" do
-    let action :: Fx () SomeException ()
+    let action :: Fx IO () SomeException ()
         action = liftIO $ do
           self <- myThreadId
           _ <- forkIO (threadDelay 50000 >> killThread self)
@@ -246,7 +249,7 @@ main = hspec do
       Right _ -> expectationFailure "Kill was swallowed as a value"
 
   it "runExceptionalIO with SomeException rethrows an async kill" do
-    let action :: Fx () SomeException ()
+    let action :: Fx IO () SomeException ()
         action = runExceptionalIO $ \() -> do
           self <- myThreadId
           _ <- forkIO (threadDelay 50000 >> killThread self)
@@ -261,17 +264,17 @@ main = hspec do
     releasedRef <- newIORef False
     ticksRef <- newIORef (0 :: Int)
     startedVar <- newEmptyMVar
-    let scope :: Scope Void ()
+    let scope :: Scope IO Void ()
         scope = do
-          _ <- acquire (pure () :: Fx () Void ())
-          _ <- registerRelease (runTotalIO (\_ -> writeIORef releasedRef True) :: Fx () Void ())
+          _ <- acquire (pure () :: Fx IO () Void ())
+          _ <- registerRelease (runTotalIO (\_ -> writeIORef releasedRef True) :: Fx IO () Void ())
           pure ()
         spinningChild =
           runTotalIO $ \_ -> forever (threadDelay 10000 >> modifyIORef' ticksRef (+ 1))
         blockingBody = do
           runTotalIO $ \_ -> putMVar startedVar ()
           runTotalIO (\_ -> threadDelay 10000000)
-        body :: Fx () Void ()
+        body :: Fx IO () Void ()
         body = void $ bindM2 (\_ _ -> pure ()) spinningChild blockingBody
     runner <- forkIO (void (runFx (scoping scope body)))
     takeMVar startedVar
@@ -288,22 +291,22 @@ main = hspec do
   it "Unawaited child future is canceled when the run returns" do
     ticksRef <- newIORef (0 :: Int)
     releasedRef <- newIORef False
-    let scope :: InternalScope.Scope Void ()
+    let scope :: InternalScope.Scope IO Void ()
         scope = do
-          _ <- InternalScope.acquire (pure () :: Internal.Fx () Void ())
+          _ <- InternalScope.acquire (pure () :: Internal.Fx IO () Void ())
           _ <- InternalScope.registerRelease
-            ( (Internal.runTotalIO $ \_ -> writeIORef releasedRef True) :: Internal.Fx () Void ()
+            ( (Internal.runTotalIO $ \_ -> writeIORef releasedRef True) :: Internal.Fx IO () Void ()
             )
           pure ()
-        child :: Internal.Fx () Void ()
+        child :: Internal.Fx IO () Void ()
         child =
           InternalScope.scoping scope $
             Internal.runTotalIO $ \_ -> forever (threadDelay 10000 >> modifyIORef' ticksRef (+ 1))
-        body :: Internal.Fx () Void ()
+        body :: Internal.Fx IO () Void ()
         body = do
           _ <- async child
           Internal.runTotalIO $ \_ -> threadDelay 100000
-    Internal.runFxInIO body
+    Internal.runFxIO body
     released <- pollUntil 2000000 (readIORef releasedRef)
     released `shouldBe` True
     firstSample <- readIORef ticksRef
@@ -316,24 +319,24 @@ main = hspec do
     gateVar <- newEmptyMVar
     finishedRef <- newIORef False
     resVar <- newEmptyMVar
-    let scope :: InternalScope.Scope Void ()
+    let scope :: InternalScope.Scope IO Void ()
         scope = do
-          _ <- InternalScope.acquire (pure () :: Internal.Fx () Void ())
+          _ <- InternalScope.acquire (pure () :: Internal.Fx IO () Void ())
           _ <- InternalScope.registerRelease
             ( (Internal.runTotalIO $ \_ -> do
                  putMVar releaseStartedVar ()
                  takeMVar gateVar
                  writeIORef finishedRef True
-              ) :: Internal.Fx () Void ()
+              ) :: Internal.Fx IO () Void ()
             )
           pure ()
-        child :: Internal.Fx () Void ()
+        child :: Internal.Fx IO () Void ()
         child = InternalScope.scoping scope (pure ())
-        body :: Internal.Fx () Void ()
+        body :: Internal.Fx IO () Void ()
         body = do
           _ <- async child
           Internal.runTotalIO $ \_ -> takeMVar releaseStartedVar
-    _ <- forkIO (try @SomeException (Internal.runFxInIO body) >>= putMVar resVar)
+    _ <- forkIO (try @SomeException (Internal.runFxIO body) >>= putMVar resVar)
     res <- timeout 2000000 (takeMVar resVar)
     case res of
       Just (Right ()) -> pure ()
@@ -350,30 +353,30 @@ main = hspec do
     parentDoneVar <- newEmptyMVar
     sampleGateVar <- newEmptyMVar
     resVar <- newEmptyMVar
-    let grandchildScope :: InternalScope.Scope Void ()
+    let grandchildScope :: InternalScope.Scope IO Void ()
         grandchildScope = do
-          _ <- InternalScope.acquire (pure () :: Internal.Fx () Void ())
+          _ <- InternalScope.acquire (pure () :: Internal.Fx IO () Void ())
           _ <- InternalScope.registerRelease
-            ( (Internal.runTotalIO $ \_ -> writeIORef releasedRef True) :: Internal.Fx () Void ()
+            ( (Internal.runTotalIO $ \_ -> writeIORef releasedRef True) :: Internal.Fx IO () Void ()
             )
           pure ()
-        grandchild :: Internal.Fx () Void ()
+        grandchild :: Internal.Fx IO () Void ()
         grandchild =
           InternalScope.scoping grandchildScope $
             Internal.runTotalIO $ \_ ->
               putMVar grandchildStartedVar () >>
                 forever (threadDelay 10000 >> modifyIORef' ticksRef (+ 1))
-        parent :: Internal.Fx () Void ()
+        parent :: Internal.Fx IO () Void ()
         parent = do
           _ <- async grandchild
           Internal.runTotalIO $ \_ -> takeMVar grandchildStartedVar
-        body :: Internal.Fx () Void ()
+        body :: Internal.Fx IO () Void ()
         body = do
           fut <- async parent
           await fut
           Internal.runTotalIO $ \_ -> putMVar parentDoneVar ()
           Internal.runTotalIO $ \_ -> takeMVar sampleGateVar
-    _ <- forkIO (try @SomeException (Internal.runFxInIO body) >>= putMVar resVar)
+    _ <- forkIO (try @SomeException (Internal.runFxIO body) >>= putMVar resVar)
     takeMVar parentDoneVar
     released <- pollUntil 2000000 (readIORef releasedRef)
     released `shouldBe` True
@@ -393,32 +396,32 @@ main = hspec do
     childStoppedRef <- newIORef False
     releaseSawStoppedRef <- newIORef False
     resVar <- newEmptyMVar
-    let childScope :: InternalScope.Scope Void ()
+    let childScope :: InternalScope.Scope IO Void ()
         childScope = do
-          _ <- InternalScope.acquire (pure () :: Internal.Fx () Void ())
+          _ <- InternalScope.acquire (pure () :: Internal.Fx IO () Void ())
           _ <- InternalScope.registerRelease
-            ( (Internal.runTotalIO $ \_ -> writeIORef childStoppedRef True) :: Internal.Fx () Void ()
+            ( (Internal.runTotalIO $ \_ -> writeIORef childStoppedRef True) :: Internal.Fx IO () Void ()
             )
           pure ()
-        parentScope :: InternalScope.Scope Void ()
+        parentScope :: InternalScope.Scope IO Void ()
         parentScope = do
-          _ <- InternalScope.acquire (pure () :: Internal.Fx () Void ())
+          _ <- InternalScope.acquire (pure () :: Internal.Fx IO () Void ())
           _ <- InternalScope.registerRelease
-            ( (Internal.runTotalIO $ \_ -> readIORef childStoppedRef >>= writeIORef releaseSawStoppedRef) :: Internal.Fx () Void ()
+            ( (Internal.runTotalIO $ \_ -> readIORef childStoppedRef >>= writeIORef releaseSawStoppedRef) :: Internal.Fx IO () Void ()
             )
           pure ()
-        child :: Internal.Fx () Void ()
+        child :: Internal.Fx IO () Void ()
         child =
           InternalScope.scoping childScope $
             Internal.runTotalIO $ \_ -> do
               putMVar childStartedVar ()
               threadDelay 10000000
-        parent :: Internal.Fx () Void ()
+        parent :: Internal.Fx IO () Void ()
         parent =
           InternalScope.scoping parentScope $ do
             _ <- async child
             Internal.runTotalIO $ \_ -> takeMVar childStartedVar
-    _ <- forkIO (try @SomeException (Internal.runFxInIO parent) >>= putMVar resVar)
+    _ <- forkIO (try @SomeException (Internal.runFxIO parent) >>= putMVar resVar)
     res <- timeout 5000000 (takeMVar resVar)
     case res of
       Just (Right ()) -> pure ()
@@ -432,32 +435,32 @@ main = hspec do
     gateVar <- newEmptyMVar
     orderRef <- newIORef ([] :: [String])
     resVar <- newEmptyMVar
-    let innerScope :: InternalScope.Scope Void ()
+    let innerScope :: InternalScope.Scope IO Void ()
         innerScope = do
-          _ <- InternalScope.acquire (pure () :: Internal.Fx () Void ())
+          _ <- InternalScope.acquire (pure () :: Internal.Fx IO () Void ())
           _ <- InternalScope.registerRelease
             ( (Internal.runTotalIO $ \_ -> do
                  modifyIORef' orderRef (++ ["inner-start"])
                  putMVar releaseStartedVar ()
                  takeMVar gateVar
                  modifyIORef' orderRef (++ ["inner-end"])
-              ) :: Internal.Fx () Void ()
+              ) :: Internal.Fx IO () Void ()
             )
           pure ()
-        outerScope :: InternalScope.Scope Void ()
+        outerScope :: InternalScope.Scope IO Void ()
         outerScope = do
-          _ <- InternalScope.acquire (pure () :: Internal.Fx () Void ())
+          _ <- InternalScope.acquire (pure () :: Internal.Fx IO () Void ())
           _ <- InternalScope.registerRelease
-            ( (Internal.runTotalIO $ \_ -> modifyIORef' orderRef (++ ["outer"])) :: Internal.Fx () Void ()
+            ( (Internal.runTotalIO $ \_ -> modifyIORef' orderRef (++ ["outer"])) :: Internal.Fx IO () Void ()
             )
           pure ()
-        child :: Internal.Fx () Void ()
+        child :: Internal.Fx IO () Void ()
         child = InternalScope.scoping (outerScope >> innerScope) (pure ())
-        body :: Internal.Fx () Void ()
+        body :: Internal.Fx IO () Void ()
         body = do
           _ <- async child
           Internal.runTotalIO $ \_ -> takeMVar releaseStartedVar
-    _ <- forkIO (try @SomeException (Internal.runFxInIO body) >>= putMVar resVar)
+    _ <- forkIO (try @SomeException (Internal.runFxIO body) >>= putMVar resVar)
     res <- timeout 2000000 (takeMVar resVar)
     case res of
       Just (Right ()) -> pure ()
@@ -475,37 +478,37 @@ main = hspec do
     parentReturnedVar <- newEmptyMVar
     orderRef <- newIORef ([] :: [String])
     resVar <- newEmptyMVar
-    let innerScope :: InternalScope.Scope Void ()
+    let innerScope :: InternalScope.Scope IO Void ()
         innerScope = do
-          _ <- InternalScope.acquire (pure () :: Internal.Fx () Void ())
+          _ <- InternalScope.acquire (pure () :: Internal.Fx IO () Void ())
           _ <- InternalScope.registerRelease
             ( (Internal.runTotalIO $ \_ -> do
                  modifyIORef' orderRef (++ ["inner-start"])
                  putMVar releaseStartedVar ()
                  takeMVar gateVar
                  modifyIORef' orderRef (++ ["inner-end"])
-              ) :: Internal.Fx () Void ()
+              ) :: Internal.Fx IO () Void ()
             )
           pure ()
-        outerScope :: InternalScope.Scope Void ()
+        outerScope :: InternalScope.Scope IO Void ()
         outerScope = do
-          _ <- InternalScope.acquire (pure () :: Internal.Fx () Void ())
+          _ <- InternalScope.acquire (pure () :: Internal.Fx IO () Void ())
           _ <- InternalScope.registerRelease
-            ( (Internal.runTotalIO $ \_ -> modifyIORef' orderRef (++ ["outer"])) :: Internal.Fx () Void ()
+            ( (Internal.runTotalIO $ \_ -> modifyIORef' orderRef (++ ["outer"])) :: Internal.Fx IO () Void ()
             )
           pure ()
-        grandchild :: Internal.Fx () Void ()
+        grandchild :: Internal.Fx IO () Void ()
         grandchild = InternalScope.scoping (outerScope >> innerScope) (pure ())
-        parent :: Internal.Fx () Void ()
+        parent :: Internal.Fx IO () Void ()
         parent = do
           _ <- async grandchild
           Internal.runTotalIO $ \_ -> takeMVar releaseStartedVar
-        body :: Internal.Fx () Void ()
+        body :: Internal.Fx IO () Void ()
         body = do
           fut <- async parent
           await fut
           Internal.runTotalIO $ \_ -> putMVar parentReturnedVar ()
-    _ <- forkIO (try @SomeException (Internal.runFxInIO body) >>= putMVar resVar)
+    _ <- forkIO (try @SomeException (Internal.runFxIO body) >>= putMVar resVar)
     takeMVar parentReturnedVar
     earlyOrder <- readIORef orderRef
     earlyOrder `shouldBe` ["inner-start"]
@@ -524,33 +527,33 @@ main = hspec do
     awaitReturnedVar <- newEmptyMVar
     orderRef <- newIORef ([] :: [String])
     resVar <- newEmptyMVar
-    let innerScope :: InternalScope.Scope Void ()
+    let innerScope :: InternalScope.Scope IO Void ()
         innerScope = do
-          _ <- InternalScope.acquire (pure () :: Internal.Fx () Void ())
+          _ <- InternalScope.acquire (pure () :: Internal.Fx IO () Void ())
           _ <- InternalScope.registerRelease
             ( (Internal.runTotalIO $ \_ -> do
                  modifyIORef' orderRef (++ ["inner-start"])
                  putMVar releaseStartedVar ()
                  takeMVar gateVar
                  modifyIORef' orderRef (++ ["inner-end"])
-              ) :: Internal.Fx () Void ()
+              ) :: Internal.Fx IO () Void ()
             )
           pure ()
-        outerScope :: InternalScope.Scope Void ()
+        outerScope :: InternalScope.Scope IO Void ()
         outerScope = do
-          _ <- InternalScope.acquire (pure () :: Internal.Fx () Void ())
+          _ <- InternalScope.acquire (pure () :: Internal.Fx IO () Void ())
           _ <- InternalScope.registerRelease
-            ( (Internal.runTotalIO $ \_ -> modifyIORef' orderRef (++ ["outer"])) :: Internal.Fx () Void ()
+            ( (Internal.runTotalIO $ \_ -> modifyIORef' orderRef (++ ["outer"])) :: Internal.Fx IO () Void ()
             )
           pure ()
-        child :: Internal.Fx () Void ()
+        child :: Internal.Fx IO () Void ()
         child = InternalScope.scoping (outerScope >> innerScope) (pure ())
-        body :: Internal.Fx () Void ()
+        body :: Internal.Fx IO () Void ()
         body = do
           fut <- async child
           await fut
           Internal.runTotalIO $ \_ -> putMVar awaitReturnedVar ()
-    _ <- forkIO (try @SomeException (Internal.runFxInIO body) >>= putMVar resVar)
+    _ <- forkIO (try @SomeException (Internal.runFxIO body) >>= putMVar resVar)
     takeMVar releaseStartedVar
     blocked <- timeout 50000 (readMVar awaitReturnedVar)
     blocked `shouldBe` Nothing
@@ -570,11 +573,11 @@ main = hspec do
     gateVar <- newEmptyMVar
     orderRef <- newIORef ([] :: [String])
     resVar <- newEmptyMVar
-    let scope :: InternalScope.Scope Void ()
+    let scope :: InternalScope.Scope IO Void ()
         scope = do
-          _ <- InternalScope.acquire (pure () :: Internal.Fx () Void ())
+          _ <- InternalScope.acquire (pure () :: Internal.Fx IO () Void ())
           _ <- InternalScope.registerRelease
-            ( (Internal.runTotalIO $ \_ -> modifyIORef' orderRef (++ ["outer"])) :: Internal.Fx () Void ()
+            ( (Internal.runTotalIO $ \_ -> modifyIORef' orderRef (++ ["outer"])) :: Internal.Fx IO () Void ()
             )
           _ <- InternalScope.registerRelease
             ( InternalScope.interruptibleRelease
@@ -583,17 +586,17 @@ main = hspec do
                      putMVar releaseStartedVar ()
                      takeMVar gateVar
                      modifyIORef' orderRef (++ ["inner-end"])
-                  ) :: Internal.Fx () Void ()
+                  ) :: Internal.Fx IO () Void ()
                 )
             )
           pure ()
-        child :: Internal.Fx () Void ()
+        child :: Internal.Fx IO () Void ()
         child = InternalScope.scoping scope (pure ())
-        body :: Internal.Fx () Void ()
+        body :: Internal.Fx IO () Void ()
         body = do
           _ <- async child
           Internal.runTotalIO $ \_ -> takeMVar releaseStartedVar
-    _ <- forkIO (try @SomeException (Internal.runFxInIO body) >>= putMVar resVar)
+    _ <- forkIO (try @SomeException (Internal.runFxIO body) >>= putMVar resVar)
     res <- timeout 2000000 (takeMVar resVar)
     case res of
       Just (Right ()) -> pure ()
@@ -611,11 +614,11 @@ main = hspec do
     outerReleasedRef <- newIORef False
     innerFinishedRef <- newIORef False
     resVar <- newEmptyMVar
-    let scope :: InternalScope.Scope Void ()
+    let scope :: InternalScope.Scope IO Void ()
         scope = do
-          _ <- InternalScope.acquire (pure () :: Internal.Fx () Void ())
+          _ <- InternalScope.acquire (pure () :: Internal.Fx IO () Void ())
           _ <- InternalScope.registerRelease
-            ( (Internal.runTotalIO $ \_ -> writeIORef outerReleasedRef True) :: Internal.Fx () Void ()
+            ( (Internal.runTotalIO $ \_ -> writeIORef outerReleasedRef True) :: Internal.Fx IO () Void ()
             )
           _ <- InternalScope.registerRelease
             ( InternalScope.interruptibleRelease
@@ -623,19 +626,19 @@ main = hspec do
                      putMVar innerStartedVar ()
                      takeMVar innerGateVar
                      writeIORef innerFinishedRef True
-                  ) :: Internal.Fx () Void ()
+                  ) :: Internal.Fx IO () Void ()
                 )
             )
           pure ()
-        child :: Internal.Fx () Void ()
+        child :: Internal.Fx IO () Void ()
         child = InternalScope.scoping scope (pure ())
-        body :: Internal.Fx () Void ()
+        body :: Internal.Fx IO () Void ()
         body = do
           fut <- async child
           Internal.runTotalIO $ \_ -> takeMVar innerStartedVar
           cancel fut
           await fut
-    _ <- forkIO (try @SomeException (Internal.runFxInIO body) >>= putMVar resVar)
+    _ <- forkIO (try @SomeException (Internal.runFxIO body) >>= putMVar resVar)
     res <- timeout 2000000 (takeMVar resVar)
     case res of
       Nothing -> expectationFailure "run did not end"
@@ -656,25 +659,25 @@ main = hspec do
     childReleasedRef <- newIORef False
     earlierReleasedRef <- newIORef False
     afterAwaitRef <- newIORef False
-    futRef <- newIORef (Nothing :: Maybe (Future Void ()))
+    futRef <- newIORef (Nothing :: Maybe (Future IO Void ()))
     resVar <- newEmptyMVar
-    let childScope :: InternalScope.Scope Void ()
+    let childScope :: InternalScope.Scope IO Void ()
         childScope = do
-          _ <- InternalScope.acquire (pure () :: Internal.Fx () Void ())
+          _ <- InternalScope.acquire (pure () :: Internal.Fx IO () Void ())
           _ <- InternalScope.registerRelease
-            ( (Internal.runTotalIO $ \_ -> writeIORef childReleasedRef True) :: Internal.Fx () Void ()
+            ( (Internal.runTotalIO $ \_ -> writeIORef childReleasedRef True) :: Internal.Fx IO () Void ()
             )
           pure ()
-        child :: Internal.Fx () Void ()
+        child :: Internal.Fx IO () Void ()
         child =
           InternalScope.scoping childScope $ do
             Internal.runTotalIO $ \_ -> putMVar childStartedVar ()
             Internal.runTotalIO $ \_ -> takeMVar childGateVar
-        scope :: InternalScope.Scope Void ()
+        scope :: InternalScope.Scope IO Void ()
         scope = do
-          _ <- InternalScope.acquire (pure () :: Internal.Fx () Void ())
+          _ <- InternalScope.acquire (pure () :: Internal.Fx IO () Void ())
           _ <- InternalScope.registerRelease
-            ( (Internal.runTotalIO $ \_ -> writeIORef earlierReleasedRef True) :: Internal.Fx () Void ()
+            ( (Internal.runTotalIO $ \_ -> writeIORef earlierReleasedRef True) :: Internal.Fx IO () Void ()
             )
           _ <- InternalScope.registerRelease
             ( do
@@ -686,13 +689,13 @@ main = hspec do
                     Internal.runTotalIO $ \_ -> writeIORef afterAwaitRef True
             )
           pure ()
-        body :: Internal.Fx () Void ()
+        body :: Internal.Fx IO () Void ()
         body = do
           fut <- async child
           Internal.runTotalIO $ \_ -> writeIORef futRef (Just fut)
           Internal.runTotalIO $ \_ -> takeMVar childStartedVar
           cancel fut
-    _ <- forkIO (try @SomeException (Internal.runFxInIO (InternalScope.scoping scope body)) >>= putMVar resVar)
+    _ <- forkIO (try @SomeException (Internal.runFxIO (InternalScope.scoping scope body)) >>= putMVar resVar)
     res <- timeout 2000000 (takeMVar resVar)
     case res of
       Nothing -> expectationFailure "run did not end"
@@ -713,22 +716,22 @@ main = hspec do
     childReleasedRef <- newIORef False
     earlierReleasedRef <- newIORef False
     afterAwaitRef <- newIORef False
-    futRef <- newIORef (Nothing :: Maybe (Future Void ()))
+    futRef <- newIORef (Nothing :: Maybe (Future IO Void ()))
     resVar <- newEmptyMVar
-    let childScope :: InternalScope.Scope Void ()
+    let childScope :: InternalScope.Scope IO Void ()
         childScope = do
-          _ <- InternalScope.acquire (pure () :: Internal.Fx () Void ())
+          _ <- InternalScope.acquire (pure () :: Internal.Fx IO () Void ())
           _ <- InternalScope.registerRelease
-            ( (Internal.runTotalIO $ \_ -> writeIORef childReleasedRef True) :: Internal.Fx () Void ()
+            ( (Internal.runTotalIO $ \_ -> writeIORef childReleasedRef True) :: Internal.Fx IO () Void ()
             )
           pure ()
-        child :: Internal.Fx () Void ()
-        child = InternalScope.scoping childScope (error "boom" :: Internal.Fx () Void ())
-        scope :: InternalScope.Scope Void ()
+        child :: Internal.Fx IO () Void ()
+        child = InternalScope.scoping childScope (error "boom" :: Internal.Fx IO () Void ())
+        scope :: InternalScope.Scope IO Void ()
         scope = do
-          _ <- InternalScope.acquire (pure () :: Internal.Fx () Void ())
+          _ <- InternalScope.acquire (pure () :: Internal.Fx IO () Void ())
           _ <- InternalScope.registerRelease
-            ( (Internal.runTotalIO $ \_ -> writeIORef earlierReleasedRef True) :: Internal.Fx () Void ()
+            ( (Internal.runTotalIO $ \_ -> writeIORef earlierReleasedRef True) :: Internal.Fx IO () Void ()
             )
           _ <- InternalScope.registerRelease
             ( do
@@ -740,12 +743,12 @@ main = hspec do
                     Internal.runTotalIO $ \_ -> writeIORef afterAwaitRef True
             )
           pure ()
-        body :: Internal.Fx () Void ()
+        body :: Internal.Fx IO () Void ()
         body = do
           fut <- async child
           Internal.runTotalIO $ \_ -> writeIORef futRef (Just fut)
           await fut
-    _ <- forkIO (try @SomeException (Internal.runFxInIO (InternalScope.scoping scope body)) >>= putMVar resVar)
+    _ <- forkIO (try @SomeException (Internal.runFxIO (InternalScope.scoping scope body)) >>= putMVar resVar)
     res <- timeout 2000000 (takeMVar resVar)
     case res of
       Nothing -> expectationFailure "run did not end"
@@ -765,15 +768,15 @@ main = hspec do
   it "Abandoned run lets an in-flight release finish" do
     startedRef <- newIORef False
     finishedRef <- newIORef False
-    let scope :: Scope Void ()
+    let scope :: Scope IO Void ()
         scope = do
-          _ <- acquire (pure () :: Fx () Void ())
+          _ <- acquire (pure () :: Fx IO () Void ())
           _ <- registerRelease ((runTotalIO $ \_ -> do
             writeIORef startedRef True
             threadDelay 300000
-            writeIORef finishedRef True) :: Fx () Void ())
+            writeIORef finishedRef True) :: Fx IO () Void ())
           pure ()
-        body :: Fx () Void ()
+        body :: Fx IO () Void ()
         body = pure ()
     runner <- forkIO (void (runFx (scoping scope body)))
     started <- pollUntil 2000000 (readIORef startedRef)
@@ -785,24 +788,24 @@ main = hspec do
   it "Abandoned run lets an acquisition-rollback release finish" do
     startedRef <- newIORef False
     finishedRef <- newIORef False
-    let first :: Scope String Int
+    let first :: Scope IO String Int
         first = do
-          a <- acquire (pure 1 :: Fx () String Int)
+          a <- acquire (pure 1 :: Fx IO () String Int)
           _ <- registerRelease ((runTotalIO $ \_ -> do
             writeIORef startedRef True
             threadDelay 300000
-            writeIORef finishedRef True) :: Fx () String ())
+            writeIORef finishedRef True) :: Fx IO () String ())
           pure a
-        failing :: Scope String Int
-        failing = acquire (throwErr "boom" :: Fx () String Int)
-        chained :: Scope String (Int, Int)
+        failing :: Scope IO String Int
+        failing = acquire (throwErr "boom" :: Fx IO () String Int)
+        chained :: Scope IO String (Int, Int)
         chained = do
           a <- first
           b <- failing
           pure (a, b)
-        body :: Fx (Int, Int) String ()
+        body :: Fx IO (Int, Int) String ()
         body = pure ()
-    runner <- forkIO (void (runFx (exposeErr (scoping chained body) :: Fx () Void (Either String ()))))
+    runner <- forkIO (void (runFx (exposeErr (scoping chained body) :: Fx IO () Void (Either String ()))))
     started <- pollUntil 2000000 (readIORef startedRef)
     started `shouldBe` True
     killThread runner
@@ -813,12 +816,12 @@ main = hspec do
     startedVar <- newEmptyMVar
     gateVar <- newEmptyMVar
     releasedRef <- newIORef False
-    let scope :: Scope Void ()
+    let scope :: Scope IO Void ()
         scope = do
-          _ <- acquire (pure () :: Fx () Void ())
-          _ <- registerRelease (runTotalIO (\_ -> writeIORef releasedRef True) :: Fx () Void ())
+          _ <- acquire (pure () :: Fx IO () Void ())
+          _ <- registerRelease (runTotalIO (\_ -> writeIORef releasedRef True) :: Fx IO () Void ())
           pure ()
-        body :: Fx () Void ()
+        body :: Fx IO () Void ()
         body =
           runTotalIO $ \_ ->
             uninterruptibleMask_ do
@@ -840,14 +843,14 @@ main = hspec do
     gateVar <- newEmptyMVar
     finishedRef <- newIORef False
     workerTidRef <- newIORef Nothing
-    let scope :: Scope Void ()
+    let scope :: Scope IO Void ()
         scope = do
-          _ <- acquire (pure () :: Fx () Void ())
+          _ <- acquire (pure () :: Fx IO () Void ())
           _ <- registerRelease ((runTotalIO $ \_ -> do
             threadDelay 100000
-            writeIORef finishedRef True) :: Fx () Void ())
+            writeIORef finishedRef True) :: Fx IO () Void ())
           pure ()
-        body :: Fx () Void ()
+        body :: Fx IO () Void ()
         body = do
           runTotalIO $ \_ -> do
             tid <- myThreadId
@@ -882,14 +885,14 @@ main = hspec do
     gateVar <- newEmptyMVar
     finishedRef <- newIORef False
     workerTidRef <- newIORef Nothing
-    let scope :: Scope Void ()
+    let scope :: Scope IO Void ()
         scope = do
-          _ <- acquire (pure () :: Fx () Void ())
+          _ <- acquire (pure () :: Fx IO () Void ())
           _ <- registerRelease ((runTotalIO $ \_ -> do
             threadDelay 100000
-            writeIORef finishedRef True) :: Fx () Void ())
+            writeIORef finishedRef True) :: Fx IO () Void ())
           pure ()
-        body :: Fx () Void ()
+        body :: Fx IO () Void ()
         body = do
           runTotalIO $ \_ -> do
             tid <- myThreadId
@@ -926,18 +929,18 @@ main = hspec do
           where
             go 0 acc = acc
             go k acc = go (k - 1) ((acc * 31 + fromIntegral (k `mod` 7)) `mod` 1000003)
-        scope :: Scope Void ()
+        scope :: Scope IO Void ()
         scope = do
-          _ <- acquire (pure () :: Fx () Void ())
+          _ <- acquire (pure () :: Fx IO () Void ())
           _ <- registerRelease ((runTotalIO $ \_ -> do
             tid <- myThreadId
             writeIORef workerTidRef (Just tid)
             writeIORef startedRef True
             n <- readIORef spinCountRef
             spin n `seq` pure ()
-            writeIORef finishedRef True) :: Fx () Void ())
+            writeIORef finishedRef True) :: Fx IO () Void ())
           pure ()
-        body :: Fx () Void ()
+        body :: Fx IO () Void ()
         body = pure ()
     void (forkIO (void (runFx (scoping scope body))))
     started <- pollUntil 2000000 (readIORef startedRef)
@@ -954,14 +957,14 @@ main = hspec do
     tailStartedVar <- newEmptyMVar
     tailGateVar <- newEmptyMVar
     finishedRef <- newIORef False
-    let inner :: Scope Void ()
+    let inner :: Scope IO Void ()
         inner = do
-          _ <- acquire (pure () :: Fx () Void ())
-          _ <- registerRelease (pure () :: Fx () Void ())
+          _ <- acquire (pure () :: Fx IO () Void ())
+          _ <- registerRelease (pure () :: Fx IO () Void ())
           pure ()
-        outer :: Scope Void ()
+        outer :: Scope IO Void ()
         outer = do
-          _ <- acquire (pure () :: Fx () Void ())
+          _ <- acquire (pure () :: Fx IO () Void ())
           _ <- registerRelease
             ( (scoping inner (pure ()))
                 >> ( runTotalIO $ \_ -> do
@@ -971,7 +974,7 @@ main = hspec do
                    )
             )
           pure ()
-        body :: Fx () Void ()
+        body :: Fx IO () Void ()
         body = pure ()
     runner <- forkIO (void (runFx (scoping outer body)))
     takeMVar tailStartedVar
@@ -985,7 +988,7 @@ main = hspec do
     ticksRef <- newIORef (0 :: Int)
     startedVar <- newEmptyMVar
     resVar <- newEmptyMVar
-    let body :: Fx () Void ()
+    let body :: Fx IO () Void ()
         body = do
           runTotalIO (\_ -> putMVar startedVar ())
           runTotalIO $ \_ -> forever (threadDelay 10000 >> modifyIORef' ticksRef (+ 1))
@@ -1008,28 +1011,28 @@ main = hspec do
     thirdRanRef <- newIORef False
     bodyRanRef <- newIORef False
     resVar <- newEmptyMVar
-    let firstScope :: Scope Void ()
+    let firstScope :: Scope IO Void ()
         firstScope = do
-          _ <- acquire (pure () :: Fx () Void ())
-          _ <- registerRelease ((runTotalIO $ \_ -> writeIORef firstReleasedRef True) :: Fx () Void ())
+          _ <- acquire (pure () :: Fx IO () Void ())
+          _ <- registerRelease ((runTotalIO $ \_ -> writeIORef firstReleasedRef True) :: Fx IO () Void ())
           pure ()
-        secondScope :: Scope Void ()
+        secondScope :: Scope IO Void ()
         secondScope = do
           _ <- acquire
             ( (runTotalIO $ \_ -> do
                  putMVar secondEnteredVar ()
                  takeMVar gateVar
                  pure ()
-              ) :: Fx () Void ()
+              ) :: Fx IO () Void ()
             )
           pure ()
-        thirdScope :: Scope Void ()
+        thirdScope :: Scope IO Void ()
         thirdScope = do
           _ <- acquire
-            ( (runTotalIO $ \_ -> writeIORef thirdRanRef True) :: Fx () Void ()
+            ( (runTotalIO $ \_ -> writeIORef thirdRanRef True) :: Fx IO () Void ()
             )
           pure ()
-        body :: Fx () Void ()
+        body :: Fx IO () Void ()
         body =
           scoping (firstScope >> secondScope >> thirdScope) $
             runTotalIO $ \_ -> writeIORef bodyRanRef True
@@ -1058,7 +1061,7 @@ main = hspec do
         spin k = do
           _ <- evaluate (show (k :: Int))
           spin (k - 1)
-        scope :: Scope Void ()
+        scope :: Scope IO Void ()
         scope = do
           _ <- acquire
             ( (runTotalIO $ \_ -> do
@@ -1066,11 +1069,11 @@ main = hspec do
                  putMVar startedVar ()
                  spin 300000
                  pure ()
-              ) :: Fx () Void ()
+              ) :: Fx IO () Void ()
             )
-          _ <- registerRelease ((runTotalIO $ \_ -> writeIORef releasedRef True) :: Fx () Void ())
+          _ <- registerRelease ((runTotalIO $ \_ -> writeIORef releasedRef True) :: Fx IO () Void ())
           pure ()
-        body :: Fx () Void ()
+        body :: Fx IO () Void ()
         body = scoping scope (runTotalIO $ \_ -> threadDelay 3000000)
     runner <- forkIO (try @SomeException (runFx body) >>= putMVar resVar)
     takeMVar startedVar
@@ -1090,31 +1093,31 @@ main = hspec do
     gateVar <- newEmptyMVar
     bodyRanRef <- newIORef False
     resVar <- newEmptyMVar
-    let firstScope :: Scope Void ()
+    let firstScope :: Scope IO Void ()
         firstScope = do
-          _ <- acquire (pure () :: Fx () Void ())
+          _ <- acquire (pure () :: Fx IO () Void ())
           _ <- registerRelease
-            ( (runTotalIO $ \_ -> modifyIORef' orderRef (++ ["1"])) :: Fx () Void ()
+            ( (runTotalIO $ \_ -> modifyIORef' orderRef (++ ["1"])) :: Fx IO () Void ()
             )
           pure ()
-        secondScope :: Scope Void ()
+        secondScope :: Scope IO Void ()
         secondScope = do
-          _ <- acquire (pure () :: Fx () Void ())
+          _ <- acquire (pure () :: Fx IO () Void ())
           _ <- registerRelease
-            ( (runTotalIO $ \_ -> modifyIORef' orderRef (++ ["2"])) :: Fx () Void ()
+            ( (runTotalIO $ \_ -> modifyIORef' orderRef (++ ["2"])) :: Fx IO () Void ()
             )
           pure ()
-        thirdScope :: Scope Void ()
+        thirdScope :: Scope IO Void ()
         thirdScope = do
           _ <- acquire
             ( (runTotalIO $ \_ -> do
                  putMVar thirdEnteredVar ()
                  takeMVar gateVar
                  pure ()
-              ) :: Fx () Void ()
+              ) :: Fx IO () Void ()
             )
           pure ()
-        body :: Fx () Void ()
+        body :: Fx IO () Void ()
         body =
           scoping (firstScope >> secondScope >> thirdScope) $
             runTotalIO $ \_ -> writeIORef bodyRanRef True
@@ -1140,23 +1143,23 @@ main = hspec do
     firstReleasedRef <- newIORef False
     secondReleasedRef <- newIORef False
     resVar <- newEmptyMVar
-    let firstScope :: Scope Void ()
+    let firstScope :: Scope IO Void ()
         firstScope = do
-          _ <- acquire (pure () :: Fx () Void ())
-          _ <- registerRelease ((runTotalIO $ \_ -> writeIORef firstReleasedRef True) :: Fx () Void ())
+          _ <- acquire (pure () :: Fx IO () Void ())
+          _ <- registerRelease ((runTotalIO $ \_ -> writeIORef firstReleasedRef True) :: Fx IO () Void ())
           pure ()
-        secondScope :: Scope Void ()
+        secondScope :: Scope IO Void ()
         secondScope = do
-          _ <- acquire (pure () :: Fx () Void ())
+          _ <- acquire (pure () :: Fx IO () Void ())
           _ <- registerRelease
             ( (runTotalIO $ \_ -> do
                  putMVar releaseStartedVar ()
                  takeMVar gateVar
                  writeIORef secondReleasedRef True
-              ) :: Fx () Void ()
+              ) :: Fx IO () Void ()
             )
           pure ()
-        body :: Fx () Void ()
+        body :: Fx IO () Void ()
         body = do
           runTotalIO $ \_ -> myThreadId >>= putMVar workerTidVar
           scoping (firstScope >> secondScope) (pure ())
@@ -1188,16 +1191,16 @@ main = hspec do
     gateVar <- newEmptyMVar
     orderRef <- newIORef ([] :: [String])
     resVar <- newEmptyMVar
-    let outerScope :: Scope Void ()
+    let outerScope :: Scope IO Void ()
         outerScope = do
-          _ <- acquire (pure () :: Fx () Void ())
+          _ <- acquire (pure () :: Fx IO () Void ())
           _ <- registerRelease
-            ( (runTotalIO $ \_ -> modifyIORef' orderRef (++ ["outer"])) :: Fx () Void ()
+            ( (runTotalIO $ \_ -> modifyIORef' orderRef (++ ["outer"])) :: Fx IO () Void ()
             )
           pure ()
-        middleScope :: Scope Void ()
+        middleScope :: Scope IO Void ()
         middleScope = do
-          _ <- acquire (pure () :: Fx () Void ())
+          _ <- acquire (pure () :: Fx IO () Void ())
           _ <- registerRelease
             ( interruptibleRelease
                 ( (runTotalIO $ \_ -> do
@@ -1205,18 +1208,18 @@ main = hspec do
                      putMVar middleStartedVar ()
                      takeMVar gateVar
                      modifyIORef' orderRef (++ ["middle-end"])
-                  ) :: Fx () Void ()
+                  ) :: Fx IO () Void ()
                 )
             )
           pure ()
-        innerScope :: Scope Void ()
+        innerScope :: Scope IO Void ()
         innerScope = do
-          _ <- acquire (pure () :: Fx () Void ())
+          _ <- acquire (pure () :: Fx IO () Void ())
           _ <- registerRelease
-            ( (runTotalIO $ \_ -> modifyIORef' orderRef (++ ["inner"])) :: Fx () Void ()
+            ( (runTotalIO $ \_ -> modifyIORef' orderRef (++ ["inner"])) :: Fx IO () Void ()
             )
           pure ()
-        body :: Fx () Void ()
+        body :: Fx IO () Void ()
         body = do
           runTotalIO $ \_ -> myThreadId >>= putMVar workerTidVar
           scoping (outerScope >> middleScope >> innerScope) (pure ())
@@ -1251,11 +1254,11 @@ main = hspec do
     afterGateRef <- newIORef False
     outerReleasedRef <- newIORef False
     resVar <- newEmptyMVar
-    let scope :: Scope SomeException ()
+    let scope :: Scope IO SomeException ()
         scope = do
-          _ <- acquire (pure () :: Fx () SomeException ())
+          _ <- acquire (pure () :: Fx IO () SomeException ())
           _ <- registerRelease
-            ( (runTotalIO $ \_ -> writeIORef outerReleasedRef True) :: Fx () SomeException ()
+            ( (runTotalIO $ \_ -> writeIORef outerReleasedRef True) :: Fx IO () SomeException ()
             )
           _ <- registerRelease
             ( interruptibleRelease
@@ -1263,11 +1266,11 @@ main = hspec do
                      liftIO $ putMVar startedVar ()
                      liftIO $ takeMVar gateVar
                      liftIO $ writeIORef afterGateRef True
-                  ) :: Fx () SomeException ()
+                  ) :: Fx IO () SomeException ()
                 )
             )
           pure ()
-        body :: Fx () SomeException ()
+        body :: Fx IO () SomeException ()
         body = scoping scope (pure ())
     runner <- forkIO (try @SomeException (runFx (absorbErr (const ()) body)) >>= putMVar resVar)
     takeMVar startedVar
@@ -1298,18 +1301,18 @@ main = hspec do
     innerReleasedRef <- newIORef False
     outerReleasedRef <- newIORef False
     resVar <- newEmptyMVar
-    let innerScope :: Scope Void ()
+    let innerScope :: Scope IO Void ()
         innerScope = do
-          _ <- acquire (pure () :: Fx () Void ())
+          _ <- acquire (pure () :: Fx IO () Void ())
           _ <- registerRelease
-            ( (runTotalIO $ \_ -> writeIORef innerReleasedRef True) :: Fx () Void ()
+            ( (runTotalIO $ \_ -> writeIORef innerReleasedRef True) :: Fx IO () Void ()
             )
           pure ()
-        outerScope :: Scope Void ()
+        outerScope :: Scope IO Void ()
         outerScope = do
-          _ <- acquire (pure () :: Fx () Void ())
+          _ <- acquire (pure () :: Fx IO () Void ())
           _ <- registerRelease
-            ( (runTotalIO $ \_ -> writeIORef outerReleasedRef True) :: Fx () Void ()
+            ( (runTotalIO $ \_ -> writeIORef outerReleasedRef True) :: Fx IO () Void ()
             )
           _ <- registerRelease
             ( interruptibleRelease
@@ -1318,12 +1321,12 @@ main = hspec do
                          putMVar startedVar ()
                          takeMVar gateVar
                          writeIORef afterGateRef True
-                      ) :: Fx () Void ()
+                      ) :: Fx IO () Void ()
                     )
                 )
             )
           pure ()
-        body :: Fx () Void ()
+        body :: Fx IO () Void ()
         body = do
           runTotalIO $ \_ -> myThreadId >>= putMVar workerTidVar
           scoping outerScope (pure ())
@@ -1353,9 +1356,9 @@ main = hspec do
     gateVar <- newEmptyMVar
     orderRef <- newIORef ([] :: [String])
     resVar <- newEmptyMVar
-    let nestedScope :: Scope Void ()
+    let nestedScope :: Scope IO Void ()
         nestedScope = do
-          _ <- acquire (pure () :: Fx () Void ())
+          _ <- acquire (pure () :: Fx IO () Void ())
           _ <- registerRelease
             ( interruptibleRelease
                 ( (runTotalIO $ \_ -> do
@@ -1363,18 +1366,18 @@ main = hspec do
                      modifyIORef' orderRef (++ ["nested-start"])
                      takeMVar gateVar
                      modifyIORef' orderRef (++ ["nested-end"])
-                  ) :: Fx () Void ()
+                  ) :: Fx IO () Void ()
                 )
             )
           pure ()
-        outerScope :: Scope Void ()
+        outerScope :: Scope IO Void ()
         outerScope = do
-          _ <- acquire (pure () :: Fx () Void ())
+          _ <- acquire (pure () :: Fx IO () Void ())
           _ <- registerRelease
-            ( (runTotalIO $ \_ -> modifyIORef' orderRef (++ ["outer"])) :: Fx () Void ()
+            ( (runTotalIO $ \_ -> modifyIORef' orderRef (++ ["outer"])) :: Fx IO () Void ()
             )
           pure ()
-        body :: Fx () Void ()
+        body :: Fx IO () Void ()
         body = do
           runTotalIO $ \_ -> myThreadId >>= putMVar workerTidVar
           scoping outerScope (scoping nestedScope (pure ()))
@@ -1404,30 +1407,30 @@ main = hspec do
     bodyRanRef <- newIORef False
     outerReleasedRef <- newIORef False
     resVar <- newEmptyMVar
-    let innerScope :: Scope Void ()
+    let innerScope :: Scope IO Void ()
         innerScope = do
           _ <- acquire
             ( (runTotalIO $ \_ -> do
                  putMVar acquireStartedVar ()
                  takeMVar gateVar
                  writeIORef acquiredRef True
-              ) :: Fx () Void ()
+              ) :: Fx IO () Void ()
             )
           pure ()
-        outerScope :: Scope Void ()
+        outerScope :: Scope IO Void ()
         outerScope = do
-          _ <- acquire (pure () :: Fx () Void ())
+          _ <- acquire (pure () :: Fx IO () Void ())
           _ <- registerRelease
-            ( (runTotalIO $ \_ -> writeIORef outerReleasedRef True) :: Fx () Void ()
+            ( (runTotalIO $ \_ -> writeIORef outerReleasedRef True) :: Fx IO () Void ()
             )
           _ <- registerRelease
             ( interruptibleRelease
                 ( scoping innerScope
-                    ( (runTotalIO $ \_ -> writeIORef bodyRanRef True) :: Fx () Void () )
+                    ( (runTotalIO $ \_ -> writeIORef bodyRanRef True) :: Fx IO () Void () )
                 )
             )
           pure ()
-        body :: Fx () Void ()
+        body :: Fx IO () Void ()
         body = do
           runTotalIO $ \_ -> myThreadId >>= putMVar workerTidVar
           scoping outerScope (pure ())
@@ -1457,34 +1460,34 @@ main = hspec do
     firstReleasedRef <- newIORef False
     thirdRanRef <- newIORef False
     loserBodyRanRef <- newIORef False
-    let firstScope :: Scope Void ()
+    let firstScope :: Scope IO Void ()
         firstScope = do
-          _ <- acquire (pure () :: Fx () Void ())
-          _ <- registerRelease ((runTotalIO $ \_ -> writeIORef firstReleasedRef True) :: Fx () Void ())
+          _ <- acquire (pure () :: Fx IO () Void ())
+          _ <- registerRelease ((runTotalIO $ \_ -> writeIORef firstReleasedRef True) :: Fx IO () Void ())
           pure ()
-        secondScope :: Scope Void ()
+        secondScope :: Scope IO Void ()
         secondScope = do
           _ <- acquire
             ( (runTotalIO $ \_ -> do
                  putMVar loserSecondEnteredVar ()
                  takeMVar loserGateVar
                  pure ()
-              ) :: Fx () Void ()
+              ) :: Fx IO () Void ()
             )
           pure ()
-        thirdScope :: Scope Void ()
+        thirdScope :: Scope IO Void ()
         thirdScope = do
           _ <- acquire
-            ( (runTotalIO $ \_ -> writeIORef thirdRanRef True) :: Fx () Void ()
+            ( (runTotalIO $ \_ -> writeIORef thirdRanRef True) :: Fx IO () Void ()
             )
           pure ()
-        loser :: Fx () Void ()
+        loser :: Fx IO () Void ()
         loser =
           scoping (firstScope >> secondScope >> thirdScope) $
             runTotalIO $ \_ -> writeIORef loserBodyRanRef True
-        winner :: Fx () Void ()
+        winner :: Fx IO () Void ()
         winner = runTotalIO $ \_ -> takeMVar loserSecondEnteredVar
-        body :: Fx () Void ()
+        body :: Fx IO () Void ()
         body = void $ concurrently $ \lift -> lift winner <|> lift loser
     res <- timeout 2000000 (try @SomeException (runFx body))
     case res of
@@ -1507,29 +1510,29 @@ main = hspec do
     releasedARef <- newIORef False
     releasedBRef <- newIORef False
     resVar <- newEmptyMVar
-    let scopeA :: Scope Void ()
+    let scopeA :: Scope IO Void ()
         scopeA = do
-          _ <- acquire (pure () :: Fx () Void ())
+          _ <- acquire (pure () :: Fx IO () Void ())
           _ <- registerRelease
             ( (runTotalIO $ \_ -> do
                  putMVar releaseAStartedVar ()
                  takeMVar gateAVar
                  writeIORef releasedARef True
-              ) :: Fx () Void ()
+              ) :: Fx IO () Void ()
             )
           pure ()
-        scopeB :: Scope Void ()
+        scopeB :: Scope IO Void ()
         scopeB = do
-          _ <- acquire (pure () :: Fx () Void ())
+          _ <- acquire (pure () :: Fx IO () Void ())
           _ <- registerRelease
             ( (runTotalIO $ \_ -> do
                  putMVar releaseBStartedVar ()
                  takeMVar gateBVar
                  writeIORef releasedBRef True
-              ) :: Fx () Void ()
+              ) :: Fx IO () Void ()
             )
           pure ()
-        body :: Fx () Void ()
+        body :: Fx IO () Void ()
         body = do
           runTotalIO $ \_ -> myThreadId >>= putMVar workerTidVar
           void $ concurrently $ \lift ->
@@ -1568,20 +1571,20 @@ main = hspec do
     handlerStartedVar <- newEmptyMVar
     handlerGateVar <- newEmptyMVar
     resVar <- newEmptyMVar
-    let scope :: Scope String ()
+    let scope :: Scope IO String ()
         scope = do
-          _ <- acquire (pure () :: Fx () String ())
+          _ <- acquire (pure () :: Fx IO () String ())
           _ <- registerRelease
-            ( (runTotalIO $ \_ -> writeIORef releasedRef True) :: Fx () String ()
+            ( (runTotalIO $ \_ -> writeIORef releasedRef True) :: Fx IO () String ()
             )
           pure ()
-        first :: Fx () String ()
+        first :: Fx IO () String ()
         first =
           scoping scope $
             runTotalIO $ \_ -> forever (threadDelay 10000 >> modifyIORef' ticksRef (+ 1))
-        second :: Fx () String ()
+        second :: Fx IO () String ()
         second = runTotalIO (\_ -> threadDelay 100000) >> throwErr "boom"
-        body :: Fx () Void ()
+        body :: Fx IO () Void ()
         body =
           handleErr
             ( \_ -> do
@@ -1607,9 +1610,9 @@ main = hspec do
       Nothing -> expectationFailure "run did not end"
 
   it "Conc empty is the Alternative identity" do
-    r1 <- runFx $ concurrently $ \lift -> lift (pure 1 :: Fx () Void Int) <|> empty
+    r1 <- runFx $ concurrently $ \lift -> lift (pure 1 :: Fx IO () Void Int) <|> empty
     r1 `shouldBe` (1 :: Int)
-    r2 <- runFx $ concurrently $ \lift -> empty <|> lift (pure 2 :: Fx () Void Int)
+    r2 <- runFx $ concurrently $ \lift -> empty <|> lift (pure 2 :: Fx IO () Void Int)
     r2 `shouldBe` (2 :: Int)
 
   it "Conc race returns the first typed error when both fail" do
@@ -1617,14 +1620,14 @@ main = hspec do
       runFx $
         exposeErr $
           concurrently $ \lift ->
-            lift (throwErr "a" :: Fx () String ())
+            lift (throwErr "a" :: Fx IO () String ())
               <|> lift (runTotalIO (\_ -> threadDelay 50000) >> throwErr "b")
     res `shouldBe` Left "a"
 
   it "A non-ThreadKilled async in a future child surfaces with the async reason" do
     -- A non-ThreadKilled asynchronous exception must still fill the future,
     -- or an awaiter would see an STM-blocked bug instead of the child failure.
-    let action :: Fx () SomeException ()
+    let action :: Fx IO () SomeException ()
         action = do
           tid <- liftIO myThreadId
           _ <- liftIO $ forkIO (threadDelay 50000 >> throwTo tid UserInterrupt)
@@ -1641,9 +1644,9 @@ main = hspec do
     -- A kill delivered while blocked in await is cancellation, not a defect.
     tidVar <- newEmptyMVar
     resVar <- newEmptyMVar
-    let spin :: Fx () Void ()
+    let spin :: Fx IO () Void ()
         spin = runTotalIO $ \_ -> threadDelay 5000000
-        body :: Fx () Void ()
+        body :: Fx IO () Void ()
         body = do
           runTotalIO $ \_ -> myThreadId >>= putMVar tidVar
           void $ concurrently $ \lift -> lift spin <|> lift spin
@@ -1658,23 +1661,23 @@ main = hspec do
       Right () -> expectationFailure "Async was swallowed"
 
   it "await on a pure future returns its value" do
-    r <- Internal.runFxInIO (await (pure 42 :: Future Void Int))
+    r <- Internal.runFxIO (await (pure 42 :: Future IO Void Int))
     r `shouldBe` (42 :: Int)
 
   it "await on an empty future blocks" do
-    res <- timeout 100000 (Internal.runFxInIO (await (empty :: Future Void ())))
+    res <- timeout 100000 (Internal.runFxIO (await (empty :: Future IO Void ())))
     res `shouldBe` Nothing
 
   it "Cancelling a completed or pure future is a no-op" do
-    let body :: Internal.Fx () Void Int
+    let body :: Internal.Fx IO () Void Int
         body = do
-          fut <- async (pure 42 :: Internal.Fx () Void Int)
+          fut <- async (pure 42 :: Internal.Fx IO () Void Int)
           Internal.runTotalIO $ \_ -> threadDelay 100000
           cancel fut
           cancel fut
-          cancel (pure () :: Future Void ())
+          cancel (pure () :: Future IO Void ())
           await fut
-    r <- Internal.runFxInIO body
+    r <- Internal.runFxIO body
     r `shouldBe` (42 :: Int)
 
   it "README Quick Start example runs" do
@@ -1682,13 +1685,13 @@ main = hspec do
       handleErr (\_ -> pure (User "fallback")) $
         scoping env $ do
           u <- fetchUser 42
-          liftErr IOError $ print u
+          liftExc IOError $ print u
           pure u
     user `shouldBe` User "User 42"
 
-  it "liftErr rethrows an async kill instead of mapping it" do
-    let action :: Fx () String ()
-        action = liftErr show $ do
+  it "liftExc rethrows an async kill instead of mapping it" do
+    let action :: Fx IO () String ()
+        action = liftExc show $ do
           self <- myThreadId
           _ <- forkIO (threadDelay 50000 >> killThread self)
           threadDelay 5000000
@@ -1698,13 +1701,13 @@ main = hspec do
       Left exc -> expectationFailure ("Wrong reason: " ++ show exc)
       Right _ -> expectationFailure "Kill was swallowed as a value"
 
-  it "liftErr maps a non-matching sync throw into a catchable Left" do
+  it "liftExc maps a non-matching sync throw into a catchable Left" do
     caught <- runFx $ handleErr (\(_ :: String) -> pure "caught") $
-      liftErr show (ioError (userError "boom")) >> pure "after"
+      liftExc show (ioError (userError "boom")) >> pure "after"
     caught `shouldBe` "caught"
 
-  it "liftErr carries the mapped exception as Left" do
-    res <- try (runFx (exposeErr (liftErr show (ioError (userError "boom"))))) :: IO (Either FxException (Either String ()))
+  it "liftExc carries the mapped exception as Left" do
+    res <- try (runFx (exposeErr (liftExc show (ioError (userError "boom"))))) :: IO (Either FxException (Either String ()))
     case res of
       Right (Left msg) -> msg `shouldBe` "user error (boom)"
       Right (Right _) -> expectationFailure "Throw was swallowed as a value"
@@ -1712,21 +1715,21 @@ main = hspec do
 
 
   it "runPartialIO maps Left and Right" do
-    leftRes <- runFx (exposeErr (runPartialIO (\_ -> pure (Left "boom")) :: Fx () String ()))
+    leftRes <- runFx (exposeErr (runPartialIO (\_ -> pure (Left "boom")) :: Fx IO () String ()))
     leftRes `shouldBe` Left "boom"
-    rightRes <- runFx (runPartialIO (\_ -> pure (Right 42)) :: Fx () Void Int)
+    rightRes <- runFx (runPartialIO (\_ -> pure (Right 42)) :: Fx IO () Void Int)
     rightRes `shouldBe` (42 :: Int)
 
   it "liftIO maps a sync exception into the typed error" do
     caught <-
       runFx $
         handleErr (\(_ :: SomeException) -> pure "caught") $
-          (liftIO (ioError (userError "boom")) :: Fx () SomeException String)
+          (liftIO (ioError (userError "boom")) :: Fx IO () SomeException String)
     caught `shouldBe` "caught"
 
   it "runTotalIO crashes on a sync exception" do
     res <- try @FxException $ runFx $
-      (runTotalIO (\_ -> ioError (userError "boom")) :: Fx () Void ())
+      (runTotalIO (\_ -> ioError (userError "boom")) :: Fx IO () Void ())
     case res of
       Left (FxException _ (UncaughtExceptionFxExceptionReason _) _) -> pure ()
       Left (FxException _ (ErrorCallFxExceptionReason _) _) -> pure ()
@@ -1736,7 +1739,7 @@ main = hspec do
   it "runExceptionalIO crashes on an unmatched sync exception" do
     res <- try @FxException $ runFx $
       absorbErr (const ()) $
-        (runExceptionalIO @PlainException (\_ -> ioError (userError "boom")) :: Fx () PlainException ())
+        (runExceptionalIO @PlainException (\_ -> ioError (userError "boom")) :: Fx IO () PlainException ())
     case res of
       Left (FxException _ (UncaughtExceptionFxExceptionReason _) _) -> pure ()
       Left (FxException _ (ErrorCallFxExceptionReason _) _) -> pure ()
@@ -1749,14 +1752,14 @@ main = hspec do
     tidVar <- newEmptyMVar
     ticksRef <- newIORef (0 :: Int)
     childReleasedRef <- newIORef False
-    let childScope :: Scope Void ()
+    let childScope :: Scope IO Void ()
         childScope = do
-          _ <- acquire (pure () :: Fx () Void ())
-          _ <- registerRelease (runTotalIO (\_ -> writeIORef childReleasedRef True) :: Fx () Void ())
+          _ <- acquire (pure () :: Fx IO () Void ())
+          _ <- registerRelease (runTotalIO (\_ -> writeIORef childReleasedRef True) :: Fx IO () Void ())
           pure ()
-        spin :: Fx () Void ()
+        spin :: Fx IO () Void ()
         spin = scoping childScope $ runTotalIO $ \_ -> forever (threadDelay 10000 >> modifyIORef' ticksRef (+ 1))
-        body :: Fx () Void ()
+        body :: Fx IO () Void ()
         body = do
           runTotalIO $ \_ -> myThreadId >>= putMVar tidVar
           void $ bindM2 (\_ _ -> pure ()) spin (pure ())
@@ -1784,14 +1787,14 @@ main = hspec do
     -- of a sync exception: the waiter sweeps before throwing the fatal.
     ticksRef <- newIORef (0 :: Int)
     childReleasedRef <- newIORef False
-    let childScope :: Scope Void ()
+    let childScope :: Scope IO Void ()
         childScope = do
-          _ <- acquire (pure () :: Fx () Void ())
-          _ <- registerRelease (runTotalIO (\_ -> writeIORef childReleasedRef True) :: Fx () Void ())
+          _ <- acquire (pure () :: Fx IO () Void ())
+          _ <- registerRelease (runTotalIO (\_ -> writeIORef childReleasedRef True) :: Fx IO () Void ())
           pure ()
-        spin :: Fx () Void ()
+        spin :: Fx IO () Void ()
         spin = scoping childScope $ runTotalIO $ \_ -> forever (threadDelay 10000 >> modifyIORef' ticksRef (+ 1))
-        body :: Fx () Void ()
+        body :: Fx IO () Void ()
         body = void $ bindM2 (\_ _ -> pure ()) spin (runTotalIO (\_ -> threadDelay 100000) >> fail "boom")
     resVar <- newEmptyMVar
     _ <- forkIO $ (try (runFx body) :: IO (Either FxException ())) >>= putMVar resVar
@@ -1812,16 +1815,16 @@ main = hspec do
     -- with its release, even though the worker itself never dies first.
     ticksRef <- newIORef (0 :: Int)
     siblingReleasedRef <- newIORef False
-    let siblingScope :: Scope Void ()
+    let siblingScope :: Scope IO Void ()
         siblingScope = do
-          _ <- acquire (pure () :: Fx () Void ())
-          _ <- registerRelease (runTotalIO (\_ -> writeIORef siblingReleasedRef True) :: Fx () Void ())
+          _ <- acquire (pure () :: Fx IO () Void ())
+          _ <- registerRelease (runTotalIO (\_ -> writeIORef siblingReleasedRef True) :: Fx IO () Void ())
           pure ()
-        sibling :: Fx () Void ()
+        sibling :: Fx IO () Void ()
         sibling = scoping siblingScope $ runTotalIO $ \_ -> forever (threadDelay 10000 >> modifyIORef' ticksRef (+ 1))
-        fatalChild :: Fx () Void ()
+        fatalChild :: Fx IO () Void ()
         fatalChild = runTotalIO (\_ -> threadDelay 100000 >> error "boom")
-        body :: Fx () Void ()
+        body :: Fx IO () Void ()
         body = void $ bindM2 (\_ _ -> pure ()) sibling (void $ bindM2 (\_ _ -> pure ()) fatalChild (runTotalIO (\_ -> threadDelay 5000000)))
     resVar <- newEmptyMVar
     _ <- forkIO $ (try (runFx body) :: IO (Either FxException ())) >>= putMVar resVar
@@ -1849,18 +1852,18 @@ main = hspec do
     _ <- forkIO (threadDelay 5000000 >> do
       f <- readIORef finishedRef
       if f then pure () else writeIORef backstopRef True >> putMVar gateVar ())
-    let loserScope :: Scope Void ()
+    let loserScope :: Scope IO Void ()
         loserScope = do
-          _ <- acquire (pure () :: Fx () Void ())
+          _ <- acquire (pure () :: Fx IO () Void ())
           _ <- registerRelease ((runTotalIO $ \_ -> do
             takeMVar gateVar
-            writeIORef finishedRef True) :: Fx () Void ())
+            writeIORef finishedRef True) :: Fx IO () Void ())
           pure ()
-        loser :: Fx () Void ()
+        loser :: Fx IO () Void ()
         loser = scoping loserScope (pure ())
-        winner :: Fx () Void ()
+        winner :: Fx IO () Void ()
         winner = runTotalIO (\_ -> threadDelay 200000)
-        body :: Fx () Void ()
+        body :: Fx IO () Void ()
         body = concurrently $ \lift -> lift winner <|> lift loser
     resVar <- newEmptyMVar
     _ <- forkIO $ (try (runFx body) :: IO (Either FxException ())) >>= putMVar resVar
@@ -1879,20 +1882,20 @@ main = hspec do
     gateVar <- newEmptyMVar
     finishedRef <- newIORef False
     resVar <- newEmptyMVar
-    let scope :: InternalScope.Scope Void ()
+    let scope :: InternalScope.Scope IO Void ()
         scope = do
-          _ <- InternalScope.acquire (pure () :: Internal.Fx () Void ())
+          _ <- InternalScope.acquire (pure () :: Internal.Fx IO () Void ())
           _ <- InternalScope.registerRelease
             ( (Internal.runTotalIO $ \_ -> do
                  putMVar releaseStartedVar ()
                  takeMVar gateVar
                  writeIORef finishedRef True
-              ) :: Internal.Fx () Void ()
+              ) :: Internal.Fx IO () Void ()
             )
           pure ()
-        child :: Internal.Fx () Void ()
+        child :: Internal.Fx IO () Void ()
         child = InternalScope.scoping scope (pure ())
-        body :: Internal.Fx () Void ()
+        body :: Internal.Fx IO () Void ()
         body = do
           fut <- async child
           Internal.runTotalIO $ \_ -> takeMVar releaseStartedVar
@@ -1901,7 +1904,7 @@ main = hspec do
           Internal.runTotalIO $ \_ ->
             pollUntil 2000000 (readIORef finishedRef) >>= \ok ->
               if ok then pure () else fail "release did not finish"
-    _ <- forkIO (try @SomeException (Internal.runFxInIO body) >>= putMVar resVar)
+    _ <- forkIO (try @SomeException (Internal.runFxIO body) >>= putMVar resVar)
     res <- timeout 2000000 (takeMVar resVar)
     case res of
       Just (Right ()) -> pure ()
@@ -1925,17 +1928,17 @@ main = hspec do
     cancelReturnedRef <- newIORef False
     releasedRef <- newIORef False
     resVar <- newEmptyMVar
-    let childScope :: InternalScope.Scope Void ()
+    let childScope :: InternalScope.Scope IO Void ()
         childScope = do
-          _ <- InternalScope.acquire (pure () :: Internal.Fx () Void ())
-          _ <- InternalScope.registerRelease ((Internal.runTotalIO $ \_ -> writeIORef releasedRef True) :: Internal.Fx () Void ())
+          _ <- InternalScope.acquire (pure () :: Internal.Fx IO () Void ())
+          _ <- InternalScope.registerRelease ((Internal.runTotalIO $ \_ -> writeIORef releasedRef True) :: Internal.Fx IO () Void ())
           pure ()
-        child :: Internal.Fx () Void ()
+        child :: Internal.Fx IO () Void ()
         child =
           InternalScope.scoping childScope (Internal.runTotalIO $ \_ -> do
             putMVar enteredVar ()
             uninterruptibleMask_ (takeMVar gateVar))
-        body :: Internal.Fx () Void ()
+        body :: Internal.Fx IO () Void ()
         body = do
           Internal.runTotalIO $ \_ -> myThreadId >>= putMVar workerTidVar
           fut <- async child
@@ -1943,7 +1946,7 @@ main = hspec do
           Internal.runTotalIO $ \_ -> takeMVar startCancelVar
           cancel fut
           Internal.runTotalIO $ \_ -> writeIORef cancelReturnedRef True
-    _ <- forkIO ((try (Internal.runFxInIO body) :: IO (Either SomeException ())) >>= putMVar resVar)
+    _ <- forkIO ((try (Internal.runFxIO body) :: IO (Either SomeException ())) >>= putMVar resVar)
     workerTid <- takeMVar workerTidVar
     takeMVar enteredVar
     takeMVar cancelSoonVar
@@ -1969,11 +1972,11 @@ main = hspec do
     -- A ThreadKilled that no sweep or cancel claimed is not teardown: the
     -- run fails with the async reason instead of the crashed-future bug.
     childTidVar <- newEmptyMVar
-    let child :: Fx () SomeException ()
+    let child :: Fx IO () SomeException ()
         child = do
           runTotalIO (\_ -> myThreadId >>= putMVar childTidVar)
           runTotalIO (\_ -> threadDelay 5000000)
-        body :: Fx () Void ()
+        body :: Fx IO () Void ()
         body = void $ bindM2 (\_ _ -> pure ()) (absorbErr (const ()) child) (runTotalIO (\_ -> threadDelay 300000))
     resVar <- newEmptyMVar
     _ <- forkIO $ (try (runFx body) :: IO (Either FxException ())) >>= putMVar resVar
@@ -1988,7 +1991,7 @@ main = hspec do
 
   it "An unmarked custom exception thrown with throwTo is treated as sync" do
     resVar <- newEmptyMVar
-    let body :: Fx () Void ()
+    let body :: Fx IO () Void ()
         body = runTotalIO $ \_ -> threadDelay 5000000
     runner <- forkIO (try @SomeException (runFx body) >>= putMVar resVar)
     threadDelay 100000
@@ -2014,10 +2017,10 @@ main = hspec do
     -- allocation-free loop (e.g. 'forever (pure ())') stays unkillable even
     -- with the reset, and no killable test could be written for it.
     resVar <- newEmptyMVar
-    let loop :: Fx () Void ()
+    let loop :: Fx IO () Void ()
         loop = go (0 :: Integer)
           where go !n = go (n + 1)
-        body :: Fx () Void ()
+        body :: Fx IO () Void ()
         body = void $ bindM2 (\_ _ -> pure ()) loop (runTotalIO (\_ -> threadDelay 10000000))
     runner <- forkIO ((try (runFx body) :: IO (Either SomeException ())) >>= putMVar resVar)
     threadDelay 100000
@@ -2041,22 +2044,22 @@ main = hspec do
     startedRef <- newIORef False
     releasedRef <- newIORef False
     gateVar <- newEmptyMVar
-    let survivorScope :: Scope Void ()
+    let survivorScope :: Scope IO Void ()
         survivorScope = do
-          _ <- acquire (pure () :: Fx () Void ())
+          _ <- acquire (pure () :: Fx IO () Void ())
           _ <- registerRelease ((runTotalIO $ \_ -> do
             writeIORef startedRef True
             takeMVar gateVar
-            writeIORef releasedRef True) :: Fx () Void ())
+            writeIORef releasedRef True) :: Fx IO () Void ())
           pure ()
-        tickKid :: Fx () Void ()
+        tickKid :: Fx IO () Void ()
         tickKid = runTotalIO $ \_ -> forever (threadDelay 10000 >> modifyIORef' ticksRef (+ 1))
-        spawnAll :: [Fx () Void ()] -> Fx () Void ()
+        spawnAll :: [Fx IO () Void ()] -> Fx IO () Void ()
         spawnAll [] = pure ()
         spawnAll (kid : kids) = void $ bindM2 (\_ _ -> pure ()) kid (spawnAll kids)
-        survivor :: Fx () Void ()
+        survivor :: Fx IO () Void ()
         survivor = scoping survivorScope (pure ()) >> spawnAll (replicate 16 tickKid)
-        body :: Fx () Void ()
+        body :: Fx IO () Void ()
         body = void $ bindM2 (\_ _ -> pure ()) survivor (runTotalIO (\_ -> threadDelay 10000000))
     resVar <- newEmptyMVar
     runner <- forkIO ((try (runFx body) :: IO (Either SomeException ())) >>= putMVar resVar)
@@ -2082,15 +2085,15 @@ main = hspec do
     startedRef <- newIORef False
     finishedRef <- newIORef False
     gateVar <- newEmptyMVar
-    let scope :: Scope Void ()
+    let scope :: Scope IO Void ()
         scope = do
-          _ <- acquire (pure () :: Fx () Void ())
+          _ <- acquire (pure () :: Fx IO () Void ())
           _ <- registerRelease ((runTotalIO $ \_ -> do
             writeIORef startedRef True
             takeMVar gateVar
-            writeIORef finishedRef True) :: Fx () Void ())
+            writeIORef finishedRef True) :: Fx IO () Void ())
           pure ()
-        body :: Fx () Void ()
+        body :: Fx IO () Void ()
         body = scoping scope (pure ())
     resVar <- newEmptyMVar
     runner <- forkIO ((try (runFx body) :: IO (Either SomeException ())) >>= putMVar resVar)
@@ -2111,24 +2114,24 @@ main = hspec do
     gateVar <- newEmptyMVar
     resVar <- newEmptyMVar
     let n = 200 :: Int
-        scope :: InternalScope.Scope Void ()
+        scope :: InternalScope.Scope IO Void ()
         scope = do
-          _ <- InternalScope.acquire (pure () :: Internal.Fx () Void ())
+          _ <- InternalScope.acquire (pure () :: Internal.Fx IO () Void ())
           _ <- InternalScope.registerRelease
-            ( (Internal.runTotalIO $ \_ -> atomically (modifyTVar' releasedVar (+ 1))) :: Internal.Fx () Void ()
+            ( (Internal.runTotalIO $ \_ -> atomically (modifyTVar' releasedVar (+ 1))) :: Internal.Fx IO () Void ()
             )
           pure ()
-        child :: Internal.Fx () Void ()
+        child :: Internal.Fx IO () Void ()
         child =
           InternalScope.scoping scope $
             Internal.runTotalIO $ \_ -> do
               atomically (modifyTVar' startedVar (+ 1))
               takeMVar gateVar
-        body :: Internal.Fx () Void ()
+        body :: Internal.Fx IO () Void ()
         body = do
           mapM_ (const (async child)) [1 .. n]
           Internal.runTotalIO $ \_ -> threadDelay 10000000
-    runner <- forkIO (try @SomeException (Internal.runFxInIO body) >>= putMVar resVar)
+    runner <- forkIO (try @SomeException (Internal.runFxIO body) >>= putMVar resVar)
     atomically $ do
       count <- readTVar startedVar
       check (count >= 10)
@@ -2154,28 +2157,28 @@ main = hspec do
     firstReleasedRef <- newIORef False
     secondReleasedRef <- newIORef False
     resVar <- newEmptyMVar
-    let firstScope :: Scope Void ()
+    let firstScope :: Scope IO Void ()
         firstScope = do
-          _ <- acquire (pure () :: Fx () Void ())
-          _ <- registerRelease ((runTotalIO $ \_ -> writeIORef firstReleasedRef True) :: Fx () Void ())
+          _ <- acquire (pure () :: Fx IO () Void ())
+          _ <- registerRelease ((runTotalIO $ \_ -> writeIORef firstReleasedRef True) :: Fx IO () Void ())
           pure ()
-        secondScope :: Scope Void ()
+        secondScope :: Scope IO Void ()
         secondScope = do
-          _ <- acquire (pure () :: Fx () Void ())
-          _ <- registerRelease ((runTotalIO $ \_ -> writeIORef secondReleasedRef True) :: Fx () Void ())
+          _ <- acquire (pure () :: Fx IO () Void ())
+          _ <- registerRelease ((runTotalIO $ \_ -> writeIORef secondReleasedRef True) :: Fx IO () Void ())
           pure ()
         -- bindM2 runs its right arm on the worker, which is the oldest
         -- victim. Put the uncancellable one there so the sweep reaches the
         -- cancellable child second, and the worker's gate blocks the old
         -- sequential delivery before the child is ever killed.
-        first :: Fx () Void ()
+        first :: Fx IO () Void ()
         first = scoping firstScope (runTotalIO $ \_ -> threadDelay 10000000)
-        second :: Fx () Void ()
+        second :: Fx IO () Void ()
         second =
           scoping secondScope (runTotalIO $ \_ -> do
             putMVar secondEntered ()
             uninterruptibleMask_ (takeMVar secondGate))
-        body :: Fx () Void ()
+        body :: Fx IO () Void ()
         body = void $ bindM2 (\_ _ -> pure ()) first second
     runner <- forkIO ((try (runFx body) :: IO (Either SomeException ())) >>= putMVar resVar)
     takeMVar secondEntered
@@ -2204,9 +2207,9 @@ main = hspec do
     startedVar <- newEmptyMVar
     gateVar <- newEmptyMVar
     finishedRef <- newIORef False
-    let scope :: Scope Void ()
+    let scope :: Scope IO Void ()
         scope = do
-          _ <- acquire (pure () :: Fx () Void ())
+          _ <- acquire (pure () :: Fx IO () Void ())
           _ <- registerRelease (do
             runTotalIO $ \_ -> do
               putMVar startedVar ()
@@ -2214,7 +2217,7 @@ main = hspec do
             void $ bindM2 (\_ _ -> pure ()) (pure ()) (pure ())
             runTotalIO $ \_ -> writeIORef finishedRef True)
           pure ()
-        body :: Fx () Void ()
+        body :: Fx IO () Void ()
         body = scoping scope (pure ())
     resVar <- newEmptyMVar
     runner <- forkIO ((try (runFx body) :: IO (Either SomeException ())) >>= putMVar resVar)
@@ -2239,9 +2242,9 @@ main = hspec do
     -- was entered masked. (Truly allocation-free loops remain unkillable by
     -- GHC design; the loop below allocates.)
     resVar <- newEmptyMVar
-    let loop :: Fx () Void ()
+    let loop :: Fx IO () Void ()
         loop = let go !n = go (n + (1 :: Integer)) in go 0
-        body :: Fx () Void ()
+        body :: Fx IO () Void ()
         body = void $ bindM2 (\_ _ -> pure ()) loop (runTotalIO (\_ -> threadDelay 10000000))
         runMasked = mask_ ((try (runFx body) :: IO (Either SomeException ())) >>= putMVar resVar)
     runner <- forkIO runMasked
@@ -2263,32 +2266,32 @@ main = hspec do
     releaseGate <- newEmptyMVar
     workerTidVar <- newEmptyMVar
     resVar <- newEmptyMVar
-    let outerScope :: Scope Void ()
+    let outerScope :: Scope IO Void ()
         outerScope = do
-          _ <- acquire (pure () :: Fx () Void ())
-          _ <- registerRelease (runTotalIO (\_ -> writeIORef outerReleasedRef True) :: Fx () Void ())
+          _ <- acquire (pure () :: Fx IO () Void ())
+          _ <- registerRelease (runTotalIO (\_ -> writeIORef outerReleasedRef True) :: Fx IO () Void ())
           pure ()
-        innerScope :: Scope Void ()
+        innerScope :: Scope IO Void ()
         innerScope = do
-          _ <- acquire (pure () :: Fx () Void ())
+          _ <- acquire (pure () :: Fx IO () Void ())
           _ <- registerRelease
             ( runTotalIO
                 ( \_ -> do
                     putMVar inCleanupVar ()
                     takeMVar releaseGate
                 ) ::
-                Fx () Void ()
+                Fx IO () Void ()
             )
           pure ()
         -- Holds the sweep open so the child can leave cleanup mid-sweep.
-        sibling :: Fx () Void ()
+        sibling :: Fx IO () Void ()
         sibling = runTotalIO $ \_ -> uninterruptibleMask_ (threadDelay 500000)
-        child :: Fx () Void ()
+        child :: Fx IO () Void ()
         child =
           scoping outerScope $ do
             scoping innerScope (pure ())
             runTotalIO $ \_ -> forever (threadDelay 10000 >> modifyIORef' ticksRef (+ 1))
-        body :: Fx () Void ()
+        body :: Fx IO () Void ()
         body = do
           runTotalIO $ \_ -> myThreadId >>= putMVar workerTidVar
           void $ concurrently $ \lift -> lift sibling <|> lift child
@@ -2365,18 +2368,18 @@ main = hspec do
         (threadDelay 100000 >> error "boom")
     asyncCleaned <- readIORef asyncCleanedRef
     asyncCleaned `shouldBe` True
-    let scope :: Scope Void ()
+    let scope :: Scope IO Void ()
         scope = do
-          _ <- acquire (pure () :: Fx () Void ())
+          _ <- acquire (pure () :: Fx IO () Void ())
           _ <- registerRelease
-            ( (runTotalIO $ \_ -> writeIORef fxCleanedRef True) :: Fx () Void ()
+            ( (runTotalIO $ \_ -> writeIORef fxCleanedRef True) :: Fx IO () Void ()
             )
           pure ()
-        child :: Fx () Void ()
+        child :: Fx IO () Void ()
         child = scoping scope (runTotalIO (\_ -> threadDelay 5000000))
-        boom :: Fx () Void ()
+        boom :: Fx IO () Void ()
         boom = runTotalIO (\_ -> threadDelay 100000 >> error "boom")
-        body :: Fx () Void ()
+        body :: Fx IO () Void ()
         body = void $ concurrently $ \lift -> (,) <$> lift child <*> lift boom
     _ <- try @FxException (runFx body)
     fxCleaned <- pollUntil 2000000 (readIORef fxCleanedRef)
@@ -2394,22 +2397,22 @@ main = hspec do
       Right () -> expectationFailure "async wait after cancel returned normally"
     asyncCleaned <- readIORef asyncCleanedRef
     asyncCleaned `shouldBe` True
-    let scope :: InternalScope.Scope Void ()
+    let scope :: InternalScope.Scope IO Void ()
         scope = do
-          _ <- InternalScope.acquire (pure () :: Internal.Fx () Void ())
+          _ <- InternalScope.acquire (pure () :: Internal.Fx IO () Void ())
           _ <- InternalScope.registerRelease
-            ( (Internal.runTotalIO $ \_ -> writeIORef fxCleanedRef True) :: Internal.Fx () Void ()
+            ( (Internal.runTotalIO $ \_ -> writeIORef fxCleanedRef True) :: Internal.Fx IO () Void ()
             )
           pure ()
-        child :: Internal.Fx () Void ()
+        child :: Internal.Fx IO () Void ()
         child = InternalScope.scoping scope (Internal.runTotalIO (\_ -> threadDelay 5000000))
-        body :: Internal.Fx () Void ()
+        body :: Internal.Fx IO () Void ()
         body = do
           fut <- async child
           Internal.runTotalIO $ \_ -> threadDelay 100000
           cancel fut
           await fut
-    fxRes <- try @Internal.FxException (Internal.runFxInIO body)
+    fxRes <- try @Internal.FxException (Internal.runFxIO body)
     case fxRes of
       Left (Internal.FxException _ (Internal.AsyncFxExceptionReason _) _) -> pure ()
       Left exc -> expectationFailure ("Unexpected failure: " ++ show exc)
@@ -2427,23 +2430,53 @@ main = hspec do
     asyncRes `shouldBe` Right "winner"
     asyncCleaned <- pollUntil 2000000 (readIORef asyncCleanedRef)
     asyncCleaned `shouldBe` True
-    let scope :: Scope Void ()
+    let scope :: Scope IO Void ()
         scope = do
-          _ <- acquire (pure () :: Fx () Void ())
+          _ <- acquire (pure () :: Fx IO () Void ())
           _ <- registerRelease
-            ( (runTotalIO $ \_ -> writeIORef fxCleanedRef True) :: Fx () Void ()
+            ( (runTotalIO $ \_ -> writeIORef fxCleanedRef True) :: Fx IO () Void ()
             )
           pure ()
-        slow :: Fx () Void String
+        slow :: Fx IO () Void String
         slow = scoping scope (runTotalIO (\_ -> threadDelay 5000000 >> pure "slow"))
-        fast :: Fx () Void String
+        fast :: Fx IO () Void String
         fast = runTotalIO (\_ -> threadDelay 100000 >> pure "winner")
-        body :: Fx () Void String
+        body :: Fx IO () Void String
         body = concurrently $ \lift -> lift slow <|> lift fast
     fxRes <- runFx body
     fxRes `shouldBe` "winner"
     fxCleaned <- pollUntil 2000000 (readIORef fxCleanedRef)
     fxCleaned `shouldBe` True
+
+  it "Fx runs under IOSim for pure values" do
+    let simRes :: Int
+        simRes = runSimOrThrow (Internal.runFxM (pure 42 :: Internal.Fx (IOSim s) () Void Int))
+    simRes `shouldBe` 42
+
+  it "Fx concurrently races under IOSim" do
+    let body :: Internal.Fx (IOSim s) () Void String
+        body = InternalConc.concurrently $ \lift -> lift slow <|> lift fast
+          where
+            slow :: Internal.Fx (IOSim s) () Void String
+            slow = Internal.runTotalIO (\_ -> Timer.threadDelay 1000000 >> pure "slow")
+            fast :: Internal.Fx (IOSim s) () Void String
+            fast = pure "winner"
+        simRes :: String
+        simRes = runSimOrThrow (Internal.runFxM body)
+    simRes `shouldBe` "winner"
+
+  it "Fx scoping releases under IOSim" do
+    let simRes :: Either String Int
+        simRes = runSimOrThrow (Internal.runFxM (Internal.exposeErr (InternalScope.scoping scope body) :: Internal.Fx (IOSim s) () Void (Either String Int)))
+          where
+            scope :: InternalScope.Scope (IOSim s) String Int
+            scope = do
+              a <- InternalScope.acquire (pure 1 :: Internal.Fx (IOSim s) () String Int)
+              _ <- InternalScope.registerRelease (pure () :: Internal.Fx (IOSim s) () String ())
+              pure a
+            body :: Internal.Fx (IOSim s) Int String Int
+            body = Internal.throwErr "boom"
+    simRes `shouldBe` Left "boom"
 
   -- RunState protocol is pinned through observable behavior, not the
   -- registry internals: normal forks complete ("await on a pure future
@@ -2470,19 +2503,19 @@ data Env = Env {dbConn :: Connection, apiKey :: String}
 data Err = ApiError String | DbError SomeException | IOError SomeException
   deriving stock Show
 
-connectDb :: String -> Fx () Err Connection
+connectDb :: String -> Fx IO () Err Connection
 connectDb _ = pure Connection
 
-closeDb :: Fx Connection Err ()
+closeDb :: Fx IO Connection Err ()
 closeDb = pure ()
 
-readApiKey :: FilePath -> Fx () Err String
+readApiKey :: FilePath -> Fx IO () Err String
 readApiKey _ = pure "key"
 
 queryUser :: Connection -> Int -> IO User
 queryUser _ n = pure (User ("User " ++ show n))
 
-env :: Scope Err Env
+env :: Scope IO Err Env
 env = do
   conn <-
     releasing closeDb $
@@ -2491,7 +2524,7 @@ env = do
     acquire (readApiKey "config.txt")
   pure $ Env conn key
 
-fetchUser :: Int -> Fx Env Err User
+fetchUser :: Int -> Fx IO Env Err User
 fetchUser userId =
   mapErr DbError $
     runExceptionalIO $ \dbEnv ->
@@ -2506,7 +2539,7 @@ pollUntil micros check
         then return True
         else threadDelay 10000 >> pollUntil (micros - 10000) check
 
-testException :: Fx () Void a -> (FxException -> Bool) -> IO ()
+testException :: Fx IO () Void a -> (FxException -> Bool) -> IO ()
 testException fx validateExc = do
   res <- try @FxException $ runFx $ fx
   case res of

@@ -14,7 +14,7 @@ import Data.List (sort)
 import Data.Maybe (isJust, isNothing)
 import Data.Void (Void)
 import Fx ()
-import Fx.Fx (Fx, FxException (..), FxExceptionReason (..), runFxInIO, runTotalIO)
+import Fx.Fx (Fx, FxException (..), FxExceptionReason (..), runFxIO, runTotalIO)
 import Fx.Future (Future, async, await, cancel)
 import Fx.Scope (Scope, acquire, registerRelease, scoping)
 import GHC.Clock (getMonotonicTimeNSec)
@@ -29,10 +29,10 @@ instance Exception ProbeAsync where
   toException = asyncExceptionToException
   fromException = asyncExceptionFromException
 
-scopeWithRelease :: IORef Bool -> Scope Void ()
+scopeWithRelease :: IORef Bool -> Scope IO Void ()
 scopeWithRelease releasedRef = do
-  _ <- acquire (pure () :: Fx () Void ())
-  _ <- registerRelease (runTotalIO (\_ -> writeIORef releasedRef True) :: Fx () Void ())
+  _ <- acquire (pure () :: Fx IO () Void ())
+  _ <- registerRelease (runTotalIO (\_ -> writeIORef releasedRef True) :: Fx IO () Void ())
   pure ()
 
 say :: String -> IO ()
@@ -59,11 +59,11 @@ main = do
       gate <- newEmptyMVar
       releasedRef <- newIORef False
       runDone <- newEmptyMVar
-      let body :: Fx () Void ()
+      let body :: Fx IO () Void ()
           body = scoping (scopeWithRelease releasedRef) $ runTotalIO $ \_ -> do
             putMVar started ()
             takeMVar gate
-      runner <- forkIO ((try (runFxInIO body) :: IO (Either SomeException ())) >>= putMVar runDone)
+      runner <- forkIO ((try (runFxIO body) :: IO (Either SomeException ())) >>= putMVar runDone)
       takeMVar started
       killThread runner
       released <- pollUntil 2000000 (readIORef releasedRef)
@@ -80,13 +80,13 @@ main = do
       gate <- newEmptyMVar
       tidVar <- newEmptyMVar
       runDone <- newEmptyMVar
-      let body :: Fx () Void ()
+      let body :: Fx IO () Void ()
           body = runTotalIO $ \_ -> do
             tid <- myThreadId
             putMVar tidVar tid
             putMVar started ()
             takeMVar gate
-      _ <- forkIO ((try (runFxInIO body) :: IO (Either SomeException ())) >>= putMVar runDone)
+      _ <- forkIO ((try (runFxIO body) :: IO (Either SomeException ())) >>= putMVar runDone)
       takeMVar started
       tid <- takeMVar tidVar
       _ <- forkIO (throwTo tid (ProbeAsync "foreign"))
@@ -105,7 +105,7 @@ main = do
       -- Same intentional stop, once as a plain killThread and once as
       -- cancel. Intent: both ends the child as cancellation, neither is a
       -- run-level fatal.
-      let child :: MVar ThreadId -> MVar () -> Fx () SomeException Int
+      let child :: MVar ThreadId -> MVar () -> Fx IO () SomeException Int
           child tidVar entered = do
             runTotalIO $ \_ -> do
               tid <- myThreadId
@@ -113,17 +113,17 @@ main = do
               putMVar entered ()
             runTotalIO (\_ -> threadDelay 5000000)
             pure 1
-          driver :: (Future SomeException Int -> MVar ThreadId -> Fx () Void ()) -> IO ()
+          driver :: (Future IO SomeException Int -> MVar ThreadId -> Fx IO () Void ()) -> IO ()
           driver stop = do
             tidVar <- newEmptyMVar
             entered <- newEmptyMVar
-            let body :: Fx () Void ()
+            let body :: Fx IO () Void ()
                 body = do
                   fut <- async (child tidVar entered)
                   runTotalIO (\_ -> takeMVar entered)
                   stop fut tidVar
                   runTotalIO (\_ -> threadDelay 500000)
-            res <- try (runFxInIO body) :: IO (Either FxException ())
+            res <- try (runFxIO body) :: IO (Either FxException ())
             putStrLn ("kill-vs-cancel " <> "result: " <> describeResult res)
       putStrLn "kill-vs-cancel plain-killThread:"
       driver
@@ -140,24 +140,24 @@ main = do
       finishedRef <- newIORef False
       runDone <- newEmptyMVar
       let step label io = runTotalIO (\_ -> putStrLn ("release stage: " <> label) >> io)
-          scope :: Scope Void ()
+          scope :: Scope IO Void ()
           scope = do
-            _ <- acquire (pure () :: Fx () Void ())
+            _ <- acquire (pure () :: Fx IO () Void ())
             _ <- registerRelease
               ( do
                   step "start" (putMVar started ())
                   step "before-gate" (pure ())
                   step "gate" (takeMVar gate)
                   step "after-gate" (pure ())
-                  fut <- async (pure () :: Fx () Void ())
+                  fut <- async (pure () :: Fx IO () Void ())
                   await fut
                   step "after-fanout" (pure ())
                   runTotalIO (\_ -> writeIORef finishedRef True)
               )
             pure ()
-          body :: Fx () Void ()
+          body :: Fx IO () Void ()
           body = scoping scope (pure ())
-      runner <- forkIO ((try (runFxInIO body) :: IO (Either SomeException ())) >>= putMVar runDone)
+      runner <- forkIO ((try (runFxIO body) :: IO (Either SomeException ())) >>= putMVar runDone)
       takeMVar started
       killThread runner
       threadDelay 100000
@@ -181,19 +181,19 @@ main = do
           spin k = do
             _ <- evaluate (show (k :: Int))
             spin (k - 1)
-          scope :: Scope Void ()
+          scope :: Scope IO Void ()
           scope = do
             _ <- acquire (runTotalIO $ \_ -> do
               writeIORef allocatedRef True
               putMVar started ()
               spin 300000
               pure ())
-            _ <- registerRelease (runTotalIO (\_ -> writeIORef releasedRef True) :: Fx () Void ())
+            _ <- registerRelease (runTotalIO (\_ -> writeIORef releasedRef True) :: Fx IO () Void ())
             pure ()
-          body :: Fx () Void ()
+          body :: Fx IO () Void ()
           body = scoping scope (runTotalIO (\_ -> threadDelay 3000000))
       t0 <- getMonotonicTimeNSec
-      runner <- forkIO ((try (runFxInIO body) :: IO (Either SomeException ())) >>= putMVar runDone)
+      runner <- forkIO ((try (runFxIO body) :: IO (Either SomeException ())) >>= putMVar runDone)
       takeMVar started
       killThread runner
       finished <- timeout 2000000 (takeMVar runDone)
@@ -214,13 +214,13 @@ main = do
       cancelReturned <- newEmptyMVar
       releasedRef <- newIORef False
       runDone <- newEmptyMVar
-      let childScope :: Scope Void ()
+      let childScope :: Scope IO Void ()
           childScope = scopeWithRelease releasedRef
-          child :: Fx () Void ()
+          child :: Fx IO () Void ()
           child = scoping childScope $ runTotalIO $ \_ -> do
             putMVar entered ()
             uninterruptibleMask_ (takeMVar gate)
-          body :: Fx () Void ()
+          body :: Fx IO () Void ()
           body = do
             fut <- async child
             runTotalIO (\_ -> readMVar entered)
@@ -229,7 +229,7 @@ main = do
             runTotalIO (\_ -> say "cancel-block: cancel returned")
             runTotalIO (\_ -> putMVar cancelReturned ())
             runTotalIO (\_ -> threadDelay 2000000)
-      _ <- forkIO ((try (runFxInIO body) :: IO (Either SomeException ())) >>= putMVar runDone)
+      _ <- forkIO ((try (runFxIO body) :: IO (Either SomeException ())) >>= putMVar runDone)
       takeMVar entered
       cancelled <- timeout 2000000 (takeMVar cancelReturned)
       putStrLn ("cancel-block cancel-returned-within-2s: " <> show (isJust cancelled))
@@ -248,24 +248,24 @@ main = do
       gate <- newEmptyMVar
       firstReleased <- newIORef False
       runDone <- newEmptyMVar
-      let first :: Scope Void ()
+      let first :: Scope IO Void ()
           first = do
-            _ <- acquire (pure () :: Fx () Void ())
-            _ <- registerRelease (runTotalIO (\_ -> writeIORef firstReleased True) :: Fx () Void ())
+            _ <- acquire (pure () :: Fx IO () Void ())
+            _ <- registerRelease (runTotalIO (\_ -> writeIORef firstReleased True) :: Fx IO () Void ())
             pure ()
-          second :: Scope Void ()
+          second :: Scope IO Void ()
           second = do
             _ <- acquire (runTotalIO (\_ -> do
               putMVar entered ()
-              takeMVar gate) :: Fx () Void ())
+              takeMVar gate) :: Fx IO () Void ())
             pure ()
-          chained :: Scope Void ()
+          chained :: Scope IO Void ()
           chained = do
             first
             second
-          body :: Fx () Void ()
+          body :: Fx IO () Void ()
           body = scoping chained (pure ())
-      runner <- forkIO ((try (runFxInIO body) :: IO (Either SomeException ())) >>= putMVar runDone)
+      runner <- forkIO ((try (runFxIO body) :: IO (Either SomeException ())) >>= putMVar runDone)
       takeMVar entered
       killThread runner
       released <- pollUntil 2000000 (readIORef firstReleased)
@@ -286,25 +286,25 @@ main = do
       released <- newTVarIO (0 :: Int)
       gate <- newEmptyMVar
       runDone <- newEmptyMVar
-      let scope :: Scope Void ()
+      let scope :: Scope IO Void ()
           scope = do
-            _ <- acquire (pure () :: Fx () Void ())
+            _ <- acquire (pure () :: Fx IO () Void ())
             _ <- registerRelease
-              ( (runTotalIO $ \_ -> atomically (modifyTVar' released (+ 1))) :: Fx () Void ()
+              ( (runTotalIO $ \_ -> atomically (modifyTVar' released (+ 1))) :: Fx IO () Void ()
               )
             pure ()
-          child :: Fx () Void ()
+          child :: Fx IO () Void ()
           child = scoping scope $ runTotalIO $ \_ -> do
             atomically (modifyTVar' started (+ 1))
             takeMVar gate
-          body :: Fx () Void ()
+          body :: Fx IO () Void ()
           body = do
             _ <- mapM (const (async child)) [1 .. n]
             runTotalIO $ \_ -> atomically $ do
               count <- readTVar started
               check (count == n)
             runTotalIO $ \_ -> threadDelay 10000000
-      runner <- forkIO ((try (runFxInIO body) :: IO (Either SomeException ())) >>= putMVar runDone)
+      runner <- forkIO ((try (runFxIO body) :: IO (Either SomeException ())) >>= putMVar runDone)
       atomically $ do
         count <- readTVar started
         check (count == n)
@@ -326,23 +326,23 @@ main = do
             entered <- newEmptyMVar
             gate <- newEmptyMVar
             runDone <- newEmptyMVar
-            let first :: Scope Void ()
+            let first :: Scope IO Void ()
                 first = do
-                  _ <- acquire (pure () :: Fx () Void ())
+                  _ <- acquire (pure () :: Fx IO () Void ())
                   pure ()
-                second :: Scope Void ()
+                second :: Scope IO Void ()
                 second = do
                   _ <- acquire
                     ( (runTotalIO $ \_ -> do
                          putMVar entered ()
                          takeMVar gate
                          pure ()
-                      ) :: Fx () Void ()
+                      ) :: Fx IO () Void ()
                     )
                   pure ()
-                body :: Fx () Void ()
+                body :: Fx IO () Void ()
                 body = scoping (first >> second) (pure ())
-            runner <- forkIO ((try (runFxInIO body) :: IO (Either SomeException ())) >>= putMVar runDone)
+            runner <- forkIO ((try (runFxIO body) :: IO (Either SomeException ())) >>= putMVar runDone)
             takeMVar entered
             t0 <- getMonotonicTimeNSec
             killThread runner

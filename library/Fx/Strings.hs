@@ -6,6 +6,10 @@ failedWaitingForFinalResult :: SomeException -> String
 failedWaitingForFinalResult exc =
   showString "Failed waiting for final result: " (show exc)
 
+awaitOwnFuture :: String
+awaitOwnFuture =
+  "Await of the current thread's own future. The future can only complete after this thread returns, so this is a guaranteed deadlock."
+
 failedWaitingForResult :: SomeException -> String
 failedWaitingForResult exc =
   showString "Failed waiting for result: " (show exc)
@@ -22,9 +26,9 @@ asyncException :: SomeAsyncException -> String
 asyncException exc =
   showString "Asynchronous exception: " (show exc)
 
-fatalErrorAtThreadPath :: [ThreadId] -> String -> String
+fatalErrorAtThreadPath :: [String] -> String -> String
 fatalErrorAtThreadPath =
-  let showTids = intercalate "/" . fmap (drop 9 . show)
+  let showTids = intercalate "/"
    in \tids reason ->
         showString ("Fatal error at thread path /") $
           showString (showTids tids) $

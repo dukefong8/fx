@@ -11,10 +11,10 @@
 In `fx` application is an IO operation that is parameterized by some environment (`env`) and an error type (`err`). It captures a common pattern, where you have a set of resources (e.g., database connections, API clients) and a well-defined error model under the following type:
 
 ```haskell
-data Fx env err result
+data Fx m env err result
 ```
 
-Which is a `Monad` among other things.
+Which is a `Monad` among other things. The `m` is polymorphic over class constraints and can be either `IO` or `IOSim s`, so the same code runs in production and in deterministic simulation.
 
 And it performs, because it is implemented simply as a modification of the Reader pattern.
 
@@ -23,7 +23,7 @@ It supports leakless structured concurrency declarable via `Alternative` and `Ap
 It provides for leakless resource management via the type:
 
 ```haskell
-data Scope err env
+data Scope m err env
 ```
 
 Which is an adaptation of the `Managed` abstraction from the [`managed`](https://hackage.haskell.org/package/managed) library.
@@ -65,7 +65,7 @@ data Err = ApiError Text | DbError SomeException | IOError SomeException
   deriving Show
 
 -- Resource acquisition with automatic cleanup
-env :: Scope Err Env
+env :: Scope IO Err Env
 env = do
   conn <-
     releasing closeDb $
@@ -75,7 +75,7 @@ env = do
   pure $ Env conn key
 
 -- Business logic with explicit dependencies
-fetchUser :: Int -> Fx Env Err User
+fetchUser :: Int -> Fx IO Env Err User
 fetchUser userId =
   mapErr DbError $
     runExceptionalIO $ \dbEnv ->
@@ -88,7 +88,7 @@ main =
     handleErr (\err -> runTotalIO $ \_ -> print err) $
       scoping env $ do
         user <- fetchUser 42
-        liftErr IOError $ print user
+        liftExc IOError $ print user
 ```
 
 ## Philosophy and Use Cases
